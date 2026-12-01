@@ -138,7 +138,7 @@ The binary is `target/release/moat` (`moat.exe` on Windows).
 
 ## Usage
 
-Create a commented `moat.toml` in the current directory:
+Create a default `moat.toml` in the current directory:
 
 ```bash
 moat init
@@ -257,6 +257,8 @@ moat completion bash > ~/.local/share/bash-completion/completions/moat
 
 ### Claude Desktop
 
+GUI clients like Claude Desktop and Cursor do not attach a terminal, so pass `--no-prompt` (otherwise actions requiring approval are denied automatically).
+
 Edit `claude_desktop_config.json` (Windows: `%APPDATA%\Claude\`, macOS: `~/Library/Application Support/Claude/`):
 
 ```json
@@ -267,6 +269,7 @@ Edit `claude_desktop_config.json` (Windows: `%APPDATA%\Claude\`, macOS: `~/Libra
       "args": [
         "wrap",
         "--allow", "C:\\Projects\\MyProject",
+        "--no-prompt",
         "--",
         "npx", "-y", "@modelcontextprotocol/server-filesystem", "C:\\Projects\\MyProject"
       ]
@@ -284,7 +287,7 @@ Edit `claude_desktop_config.json` (Windows: `%APPDATA%\Claude\`, macOS: `~/Libra
   "mcpServers": {
     "guarded-git": {
       "command": "moat",
-      "args": ["wrap", "--allow", ".", "--read-only", "--", "mcp-server-git"]
+      "args": ["wrap", "--preset", "git", "--allow", ".", "--read-only", "--no-prompt", "--", "mcp-server-git"]
     }
   }
 }
@@ -317,7 +320,7 @@ Server versions are pinned in the script: `@modelcontextprotocol/server-filesyst
 
 ## Platform tests
 
-The CI test matrix targets Linux, macOS and Windows. Unix fixtures cover symlink resolution and hardlinks. Windows fixtures cover directory junctions, NT namespace paths and hardlinks. The Windows ConPTY check covers terminal approval, Ctrl+C exit code 130 and cleanup of child processes.
+The CI test matrix runs unit tests on Linux, macOS and Windows (plus `scripts/real_server_check.py` against 8 real MCP servers on Linux). Unix fixtures cover symlink resolution and hardlinks; Windows fixtures cover directory junctions, NT namespace paths and hardlinks. Locally, `scripts/windows_console_check.py` verifies Windows ConPTY terminal approval, Ctrl+C exit code 130 and child process cleanup.
 
 ## Development
 

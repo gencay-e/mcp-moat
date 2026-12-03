@@ -4,7 +4,7 @@
 # ==============================================================================
 
 # Allowed root paths for filesystem access (path jailing).
-# Relative paths are resolved against the current working directory.
+# Relative paths are resolved against the folder that contains this file.
 # Paths outside this boundary are blocked.
 allowed_paths = ["."]
 

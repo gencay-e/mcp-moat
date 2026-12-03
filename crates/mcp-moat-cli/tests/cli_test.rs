@@ -2063,3 +2063,676 @@ async fn audit_key_is_removed_from_child_and_eof_seals_all_levels() {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[tokio::test]
+async fn audit_verify_empty_log_fails_with_empty_status() {
+    let dir = std::env::var_os("MOAT_TEST_TEMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = dir.join(format!("moat-empty-audit-{}.jsonl", std::process::id()));
+    std::fs::write(&path, "").unwrap();
+
+    for extra in [&[][..], &["--require-seal"][..]] {
+        let mut args = vec!["audit", "verify"];
+        args.extend_from_slice(extra);
+        let out = Command::new(get_moat_bin())
+            .args(&args)
+            .arg(&path)
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("FAILED (EMPTY LOG)"), "stderr: {stderr}");
+        assert!(!stderr.contains("PASSED"), "stderr: {stderr}");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn init_writes_comments_and_check_rejects_unknown_keys() {
+    let dir = std::env::var_os("MOAT_TEST_TEMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let init_path = dir.join(format!("moat-init-check-{}.toml", std::process::id()));
+    let typo_path = dir.join(format!("moat-typo-check-{}.toml", std::process::id()));
+    let _ = std::fs::remove_file(&init_path);
+    let _ = std::fs::remove_file(&typo_path);
+
+    let init_out = Command::new(get_moat_bin())
+        .args(["init", init_path.to_str().unwrap()])
+        .output()
+        .await
+        .unwrap();
+    assert!(init_out.status.success());
+    let init_text = std::fs::read_to_string(&init_path).unwrap();
+    assert!(init_text.lines().any(|l| l.starts_with('#')));
+
+    let check_ok = Command::new(get_moat_bin())
+        .args(["check", "--config", init_path.to_str().unwrap()])
+        .output()
+        .await
+        .unwrap();
+    assert!(check_ok.status.success());
+
+    std::fs::write(&typo_path, "compact_schema = true\n").unwrap();
+    let check_bad = Command::new(get_moat_bin())
+        .args(["check", "--config", typo_path.to_str().unwrap()])
+        .output()
+        .await
+        .unwrap();
+    assert!(!check_bad.status.success());
+    let bad_err = String::from_utf8_lossy(&check_bad.stderr);
+    assert!(bad_err.contains("compact_schema"), "stderr: {bad_err}");
+
+    let _ = std::fs::remove_file(&init_path);
+    let _ = std::fs::remove_file(&typo_path);
+}
+
+#[tokio::test]
+async fn codegen_follows_next_cursor_pagination_and_aborts_on_page_error() {
+    let dir = std::env::var_os("MOAT_TEST_TEMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let server_script = dir.join(format!("moat-paged-mcp-{}.py", std::process::id()));
+    let out_file = dir.join(format!("moat-paged-out-{}.ts", std::process::id()));
+    let _ = std::fs::remove_file(&out_file);
+
+    std::fs::write(
+        &server_script,
+        r#"import json, sys
+fail_p2 = "--fail-p2" in sys.argv
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    m = msg.get("method")
+    if m == "initialize":
+        res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "paged", "version": "1"}}
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}), flush=True)
+    elif m == "tools/list":
+        cursor = (msg.get("params") or {}).get("cursor")
+        if cursor is None:
+            res = {"tools": [{"name": "tool_one", "inputSchema": {"type": "object"}}], "nextCursor": "p2"}
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}), flush=True)
+        elif cursor == "p2":
+            if fail_p2:
+                print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "page 2 failed"}}), flush=True)
+            else:
+                res = {"tools": [{"name": "tool_two", "inputSchema": {"type": "object"}}]}
+                print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let ok_out = Command::new(get_moat_bin())
+        .args([
+            "codegen",
+            "--format",
+            "ts",
+            "--output",
+            out_file.to_str().unwrap(),
+            "--",
+            "python",
+            "-u",
+            server_script.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let generated = std::fs::read_to_string(&out_file).unwrap();
+    assert!(
+        generated.contains("function tool_one("),
+        "gen:\n{generated}"
+    );
+    assert!(
+        generated.contains("function tool_two("),
+        "gen:\n{generated}"
+    );
+
+    let _ = std::fs::remove_file(&out_file);
+    let fail_out = Command::new(get_moat_bin())
+        .args([
+            "codegen",
+            "--format",
+            "ts",
+            "--output",
+            out_file.to_str().unwrap(),
+            "--",
+            "python",
+            "-u",
+            server_script.to_str().unwrap(),
+            "--fail-p2",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!fail_out.status.success());
+    assert!(
+        !out_file.exists(),
+        "failed pagination must not publish partial output file"
+    );
+
+    let _ = std::fs::remove_file(&server_script);
+    let _ = std::fs::remove_file(&out_file);
+}
+
+async fn codegen_against_mock(mode: Option<&str>) -> std::process::Output {
+    let mut cmd = Command::new(get_moat_bin());
+    cmd.args(["codegen", "--format", "ts", "--"])
+        .arg(get_mock_server_bin());
+    if let Some(mode) = mode {
+        cmd.args(["--mode", mode]);
+    }
+    cmd.output().await.unwrap()
+}
+
+/// A 2026-07-28 server rejects `initialize`; codegen must list tools statelessly, with `_meta`
+/// on every page, and follow pagination.
+#[tokio::test]
+async fn codegen_uses_stateless_2026_07_28_without_initialize() {
+    let output = codegen_against_mock(Some("modern")).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Protocol: 2026-07-28 (stateless)"),
+        "{stderr}"
+    );
+    assert!(stdout.contains("function echo("), "{stdout}");
+    // page 2 only exists behind the cursor; its description echoes what the server received
+    let expected = format!("client={} protocol=2026-07-28", env!("CARGO_PKG_VERSION"));
+    assert!(stdout.contains(&expected), "{stdout}");
+}
+
+/// -32022 identifies a modern server that lacks 2026-07-28; codegen picks the newest common
+/// version from `data.supported` (the mock accepts only 2025-06-18) and uses the handshake.
+#[tokio::test]
+async fn codegen_negotiates_after_unsupported_protocol_version() {
+    let output = codegen_against_mock(Some("modern-unsupported")).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Protocol: 2025-06-18 (initialize handshake)"),
+        "{stderr}"
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("function write_file("));
+}
+
+/// A legacy server answers `server/discover` with -32601 and negotiates 2024-11-05.
+#[tokio::test]
+async fn codegen_falls_back_to_initialize_for_legacy_servers() {
+    let output = codegen_against_mock(None).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Protocol: 2024-11-05 (initialize handshake)"),
+        "{stderr}"
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("function echo("));
+}
+
+/// Some legacy servers never answer unknown requests before `initialize`: the probe times out.
+#[tokio::test]
+async fn codegen_falls_back_when_legacy_server_ignores_discover() {
+    let output = codegen_against_mock(Some("silent-unknown")).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Protocol: 2024-11-05 (initialize handshake)"),
+        "{stderr}"
+    );
+}
+
+/// Canonical path without the Windows verbatim `\\?\` prefix, which the policy rejects.
+fn plain_canonical(path: &Path) -> PathBuf {
+    let canonical = path.canonicalize().unwrap();
+    PathBuf::from(canonical.to_string_lossy().trim_start_matches(r"\\?\"))
+}
+
+fn temp_path(name: &str) -> PathBuf {
+    std::env::var_os("MOAT_TEST_TEMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("{name}-{}", std::process::id()))
+}
+
+/// Runs one sealed proxy session that appends to `log`.
+async fn audited_session(log: &Path, key: Option<&str>) {
+    let mut cmd = Command::new(get_moat_bin());
+    cmd.args(["wrap", "--audit-log"])
+        .arg(log)
+        .arg("--")
+        .arg(get_mock_server_bin())
+        .stdin(Stdio::null());
+    if let Some(key) = key {
+        cmd.env("MOAT_AUDIT_KEY", key);
+    }
+    assert!(cmd.output().await.unwrap().status.success());
+}
+
+async fn audit_cli(args: &[&str], key: Option<&str>) -> (i32, String, String) {
+    let mut cmd = Command::new(get_moat_bin());
+    cmd.arg("audit").args(args).env_remove("MOAT_AUDIT_KEY");
+    if let Some(key) = key {
+        cmd.env("MOAT_AUDIT_KEY", key);
+    }
+    let out = cmd.output().await.unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn audit_verify_reports_key_required_and_incomplete() {
+    let log = temp_path("moat-audit-states.jsonl");
+    let _ = std::fs::remove_file(&log);
+    audited_session(&log, Some("cli-key")).await;
+    let path = log.to_str().unwrap();
+
+    let (code, _, err) = audit_cli(&["verify", path], None).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("FAILED (KEY REQUIRED)"), "{err}");
+    let (code, _, err) = audit_cli(&["verify", "--require-seal", path], Some("cli-key")).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("PASSED") && err.contains("HMAC-SHA256"),
+        "{err}"
+    );
+
+    let text = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, &text[..text.len() - 20]).unwrap();
+    let (code, _, err) = audit_cli(&["verify", path], Some("cli-key")).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("FAILED (INCOMPLETE)"), "{err}");
+    std::fs::remove_file(&log).unwrap();
+}
+
+#[tokio::test]
+async fn audit_checkpoint_catches_deleted_truncated_and_replaced_logs() {
+    let log = temp_path("moat-audit-cp.jsonl");
+    let checkpoint = temp_path("moat-audit-cp.checkpoint.json");
+    let other = temp_path("moat-audit-cp-other.jsonl");
+    for p in [&log, &checkpoint, &other] {
+        let _ = std::fs::remove_file(p);
+    }
+    audited_session(&log, Some("cli-key")).await;
+    audited_session(&log, Some("cli-key")).await;
+    let (path, cp) = (log.to_str().unwrap(), checkpoint.to_str().unwrap());
+
+    let (code, _, err) = audit_cli(&["checkpoint", path, "-o", cp], None).await;
+    assert_eq!(code, 1, "checkpoint must need the key: {err}");
+    let (code, _, err) = audit_cli(&["checkpoint", path, "-o", cp], Some("cli-key")).await;
+    assert_eq!(code, 0, "{err}");
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&checkpoint).unwrap()).unwrap();
+    assert_eq!(saved["format"], "mcp-moat-audit-checkpoint");
+    assert_eq!(saved["sessions"].as_array().unwrap().len(), 2);
+
+    let verify_args = ["verify", path, "--checkpoint", cp];
+    let verify = |key| audit_cli(&verify_args, key);
+    let (code, _, err) = verify(Some("cli-key")).await;
+    assert_eq!(code, 0, "{err}");
+
+    // appended session after the checkpoint
+    audited_session(&log, Some("cli-key")).await;
+    let (code, _, err) = verify(Some("cli-key")).await;
+    assert_eq!(code, 0, "{err}");
+
+    // wrong key
+    let (code, _, err) = verify(Some("other-key")).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("TAMPER DETECTED"), "{err}");
+
+    // cut back to the first session
+    let full = std::fs::read_to_string(&log).unwrap();
+    let first_session: String = {
+        let first_id = serde_json::from_str::<Value>(full.lines().next().unwrap()).unwrap()
+            ["session_id"]
+            .clone();
+        full.lines()
+            .filter(|l| serde_json::from_str::<Value>(l).unwrap()["session_id"] == first_id)
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
+    std::fs::write(&log, &first_session).unwrap();
+    let (code, _, err) = audit_cli(&["verify", path], Some("cli-key")).await;
+    assert_eq!(code, 0, "the chain alone cannot see the cut: {err}");
+    let (code, _, err) = verify(Some("cli-key")).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("TAMPER DETECTED"), "{err}");
+
+    // replaced by another valid log
+    audited_session(&other, Some("cli-key")).await;
+    std::fs::copy(&other, &log).unwrap();
+    let (code, _, err) = verify(Some("cli-key")).await;
+    assert_eq!(code, 1);
+    assert!(err.contains("TAMPER DETECTED"), "{err}");
+
+    // deleted
+    std::fs::remove_file(&log).unwrap();
+    let (code, _, err) = verify(Some("cli-key")).await;
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("TAMPER DETECTED") && err.contains("missing"),
+        "{err}"
+    );
+
+    for p in [&checkpoint, &other] {
+        std::fs::remove_file(p).unwrap();
+    }
+}
+
+/// Relative paths in a config file resolve against the file's folder, not the working directory.
+/// The run starts in a different folder that contains a decoy `jail` directory.
+#[tokio::test]
+async fn config_paths_are_relative_to_the_config_file() {
+    let root = temp_path("moat-path-contract");
+    let _ = std::fs::remove_dir_all(&root);
+    let cfg_dir = root.join("cfg");
+    let cwd = root.join("elsewhere");
+    for dir in [
+        cfg_dir.join("jail"),
+        cfg_dir.join("pjail"),
+        cfg_dir.join("logs"),
+        cwd.join("jail"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let cfg_dir = plain_canonical(&cfg_dir);
+    let cwd = plain_canonical(&cwd);
+    std::fs::write(
+        cfg_dir.join("moat.toml"),
+        r#"allowed_paths = ["jail"]
+always_allow_tools = ["write_file"]
+audit_log = "logs/audit.jsonl"
+
+[presets.custom]
+allowed_paths = ["pjail"]
+"#,
+    )
+    .unwrap();
+    let config = cfg_dir.join("moat.toml");
+
+    let check = Command::new(get_moat_bin())
+        .current_dir(&cwd)
+        .args(["check", "--config"])
+        .arg(&config)
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(
+        stdout.contains(&cfg_dir.join("jail").display().to_string()),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains(&cwd.join("jail").display().to_string()),
+        "{stdout}"
+    );
+
+    // a write through the proxy: allowed under cfg/jail, blocked under the working directory's jail
+    async fn write(cwd: &Path, config: &Path, preset: Option<&str>, target: &Path) -> bool {
+        let mut cmd = Command::new(get_moat_bin());
+        cmd.current_dir(cwd)
+            .args(["wrap", "--no-prompt", "--config"])
+            .arg(config);
+        if let Some(p) = preset {
+            cmd.args(["--preset", p]);
+        }
+        let mut child = cmd
+            .arg("--")
+            .arg(get_mock_server_bin())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "write_file", "arguments": {"path": target.to_string_lossy(), "content": "x"}}});
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(format!("{call}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let reply: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        drop(stdin);
+        let _ = child.wait().await;
+        reply.get("error").is_none() && reply["result"]["isError"] != true
+    }
+
+    let inside = cfg_dir.join("jail").join("ok.txt");
+    let decoy = cwd.join("jail").join("decoy.txt");
+    assert!(write(&cwd, &config, None, &inside).await);
+    assert!(inside.exists());
+    assert!(!write(&cwd, &config, None, &decoy).await);
+    assert!(!decoy.exists());
+    // the config preset's relative path also follows the config file
+    let preset_target = cfg_dir.join("pjail").join("p.txt");
+    assert!(write(&cwd, &config, Some("custom"), &preset_target).await);
+    assert!(!write(&cwd, &config, Some("custom"), &inside).await);
+    // the audit log lands next to the config, not in the working directory
+    assert!(cfg_dir.join("logs").join("audit.jsonl").exists());
+    assert!(!cwd.join("logs").exists());
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// `moat explain` must say what `moat wrap --no-prompt` then does with the same call: ALLOW is
+/// forwarded to the server, BLOCK and ASK_OPERATOR are answered by moat. Every rule is covered,
+/// with a nested config read from a foreign working directory.
+#[tokio::test]
+async fn explain_matches_wrap_for_every_rule() {
+    let root = temp_path("moat-explain");
+    let _ = std::fs::remove_dir_all(&root);
+    let cfg_dir = root.join("cfg").join("nested");
+    let cwd = root.join("elsewhere");
+    std::fs::create_dir_all(cfg_dir.join("jail")).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cfg_dir = plain_canonical(&cfg_dir);
+    let cwd = plain_canonical(&cwd);
+    let jail = cfg_dir.join("jail");
+    std::fs::write(jail.join("r.txt"), "r").unwrap();
+    let config = cfg_dir.join("moat.toml");
+    std::fs::write(
+        &config,
+        r#"allowed_paths = ["jail"]
+always_allow_tools = ["write_file"]
+hidden_tools = ["secret_tool"]
+protected_files = ["jail/protected.txt"]
+"#,
+    )
+    .unwrap();
+    let in_jail = |name: &str| jail.join(name).to_string_lossy().into_owned();
+    let outside = root.join("outside.txt").to_string_lossy().into_owned();
+
+    struct Case {
+        flags: &'static [&'static str],
+        tool: Option<(&'static str, Value)>,
+        resource: Option<String>,
+        decision: &'static str,
+        rule: &'static str,
+    }
+    let case = |flags, tool: &'static str, args: Value, decision, rule| Case {
+        flags,
+        tool: Some((tool, args)),
+        resource: None,
+        decision,
+        rule,
+    };
+    let cases = vec![
+        case(
+            &[],
+            "write_file",
+            json!({"path": in_jail("ok.txt"), "content": "x"}),
+            "ALLOW",
+            "allowed",
+        ),
+        case(
+            &[],
+            "write_file",
+            json!({"path": outside, "content": "x"}),
+            "BLOCK",
+            "path_jail",
+        ),
+        case(
+            &[],
+            "echo",
+            json!({"message": "hi"}),
+            "BLOCK",
+            "unknown_tool",
+        ),
+        case(&[], "secret_tool", json!({}), "BLOCK", "hidden_tool"),
+        case(
+            &[],
+            "write_file",
+            json!({"path": in_jail("a.txt"), "content": "x", "command": "rm -rf /"}),
+            "BLOCK",
+            "blocked_command",
+        ),
+        case(
+            &[],
+            "write_file",
+            json!({"path": in_jail("b.txt"), "content": "x", "command": "ls"}),
+            "ASK_OPERATOR",
+            "command_needs_approval",
+        ),
+        case(
+            &[],
+            "write_file",
+            json!({"path": in_jail("protected.txt"), "content": "x"}),
+            "ASK_OPERATOR",
+            "protected_file",
+        ),
+        case(
+            &["--read-only"],
+            "write_file",
+            json!({"path": in_jail("ro.txt"), "content": "x"}),
+            "BLOCK",
+            "read_only",
+        ),
+        case(
+            &["--require-approval"],
+            "write_file",
+            json!({"path": in_jail("ra.txt"), "content": "x"}),
+            "ASK_OPERATOR",
+            "write_needs_approval",
+        ),
+        Case {
+            flags: &[],
+            tool: None,
+            resource: Some(format!(
+                "file://{}{}",
+                if cfg!(windows) { "/" } else { "" },
+                in_jail("r.txt").replace('\\', "/")
+            )),
+            decision: "ALLOW",
+            rule: "allowed",
+        },
+        Case {
+            flags: &[],
+            tool: None,
+            resource: Some("test://static".into()),
+            decision: "BLOCK",
+            rule: "resource_uri",
+        },
+    ];
+
+    for c in &cases {
+        let mut explain = Command::new(get_moat_bin());
+        explain
+            .current_dir(&cwd)
+            .args(["explain", "--json", "--config"])
+            .arg(&config)
+            .args(c.flags);
+        let request = match (&c.tool, &c.resource) {
+            (Some((name, args)), _) => {
+                explain.args(["--tool", name, "--args", &args.to_string()]);
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": name, "arguments": args}})
+            }
+            (None, Some(uri)) => {
+                explain.args(["--resource", uri]);
+                json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"uri": uri}})
+            }
+            _ => unreachable!(),
+        };
+        let out = explain.output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let explained: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let label = format!("{} {}", c.rule, request);
+        assert_eq!(explained["decision"], c.decision, "{label}: {explained}");
+        assert_eq!(explained["rule"], c.rule, "{label}: {explained}");
+        assert_eq!(explained["config_source"], config.display().to_string());
+
+        let mut child = Command::new(get_moat_bin())
+            .current_dir(&cwd)
+            .args(["wrap", "--no-prompt", "--config"])
+            .arg(&config)
+            .args(c.flags)
+            .arg("--")
+            .arg(get_mock_server_bin())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let reply = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(stdin);
+        let _ = child.wait().await;
+        let answered_by_moat = reply.contains("[MCP-MOAT:") || reply.contains("Policy violation");
+        assert_eq!(answered_by_moat, c.decision != "ALLOW", "{label}: {reply}");
+        if c.decision == "ASK_OPERATOR" {
+            assert!(reply.contains("--no-prompt"), "{label}: {reply}");
+        }
+    }
+
+    // the text form names the rule and the resolved path
+    let text = Command::new(get_moat_bin())
+        .current_dir(&cwd)
+        .args(["explain", "--config"])
+        .arg(&config)
+        .args(["--tool", "write_file", "--args"])
+        .arg(json!({"path": "jail/ok.txt"}).to_string())
+        .output()
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("Decision: BLOCK"), "{text}");
+    assert!(text.contains("Rule:     path_jail"), "{text}");
+    std::fs::remove_dir_all(&root).unwrap();
+}

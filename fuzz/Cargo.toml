@@ -1,0 +1,52 @@
+[package]
+name = "mcp-moat-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mcp-moat-core = { path = "../crates/mcp-moat-core" }
+serde_json = "1"
+toml = "1"
+
+# not part of the main workspace: built with `cargo fuzz`
+[workspace]
+
+[[bin]]
+name = "jsonrpc_frame"
+path = "fuzz_targets/jsonrpc_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_toml"
+path = "fuzz_targets/policy_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "command_matcher"
+path = "fuzz_targets/command_matcher.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path_normalize"
+path = "fuzz_targets/path_normalize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audit_verify"
+path = "fuzz_targets/audit_verify.rs"
+test = false
+doc = false
+bench = false

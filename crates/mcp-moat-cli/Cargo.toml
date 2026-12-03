@@ -4,6 +4,7 @@ description = "Stdio policy proxy for Model Context Protocol (MCP) servers"
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -17,9 +18,9 @@ name = "moat"
 path = "src/main.rs"
 
 [dependencies]
-mcp-moat-core = { path = "../mcp-moat-core", version = "0.4.0" }
-mcp-moat-proxy = { path = "../mcp-moat-proxy", version = "0.4.0" }
-mcp-moat-tty = { path = "../mcp-moat-tty", version = "0.4.0" }
+mcp-moat-core = { path = "../mcp-moat-core", version = "0.5.0" }
+mcp-moat-proxy = { path = "../mcp-moat-proxy", version = "0.5.0" }
+mcp-moat-tty = { path = "../mcp-moat-tty", version = "0.5.0" }
 clap.workspace = true
 clap_complete.workspace = true
 tokio.workspace = true

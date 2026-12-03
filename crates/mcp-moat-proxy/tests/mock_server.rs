@@ -1,10 +1,108 @@
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, Stdout};
 use tokio::sync::Mutex;
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, LinesCodec};
+
+/// Protocol era the mock plays: `legacy` (default), `modern` (2026-07-28 only),
+/// `modern-unsupported` (answers `server/discover` with -32022 and speaks legacy 2025-06-18)
+/// or `silent-unknown` (legacy server that ignores unknown requests before `initialize`).
+static MODE: OnceLock<String> = OnceLock::new();
+
+const MODERN: &str = "2026-07-28";
+
+fn mode() -> &'static str {
+    MODE.get().map(String::as_str).unwrap_or("legacy")
+}
+
+fn meta_str<'a>(req: &'a Value, key: &str) -> Option<&'a str> {
+    req.pointer("/params/_meta")
+        .and_then(|m| m.get(key))
+        .and_then(Value::as_str)
+}
+
+/// Era-specific answers. `Some(None)` means "handled, send nothing"; `None` falls through to the
+/// shared legacy handlers.
+fn era_response(method: &str, id: &Option<Value>, req: &Value) -> Option<Option<Value>> {
+    let err = |code: i64, message: String, data: Value| {
+        Some(Some(
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message, "data": data}}),
+        ))
+    };
+    match (mode(), method) {
+        ("modern", "server/discover") => Some(Some(json!({
+            "jsonrpc": "2.0", "id": id,
+            "result": {
+                "resultType": "complete",
+                "supportedVersions": [MODERN],
+                "capabilities": {"tools": {}},
+                "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "mock-modern", "version": "1.0.0"}}
+            }
+        }))),
+        ("modern", "initialize") => err(
+            -32601,
+            format!("initialize is not supported; supported protocol versions: {MODERN}"),
+            Value::Null,
+        ),
+        ("modern", _) if id.is_some() => {
+            let version = meta_str(req, "io.modelcontextprotocol/protocolVersion");
+            let has_caps = req
+                .pointer("/params/_meta/io.modelcontextprotocol~1clientCapabilities")
+                .is_some_and(Value::is_object);
+            if version != Some(MODERN) || !has_caps {
+                return err(
+                    -32602,
+                    "Missing required _meta protocol fields".into(),
+                    Value::Null,
+                );
+            }
+            if method == "tools/list" {
+                let client = req
+                    .pointer("/params/_meta/io.modelcontextprotocol~1clientInfo/version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none");
+                let page_two = req.pointer("/params/cursor").and_then(Value::as_str) == Some("p2");
+                let tools = if page_two {
+                    json!([{"name": "probe_info", "description": format!("client={client} protocol={MODERN}"),
+                            "inputSchema": {"type": "object", "properties": {}}}])
+                } else {
+                    json!([{"name": "echo", "description": "Echo input back",
+                            "inputSchema": {"type": "object", "properties": {"message": {"type": "string"}}}}])
+                };
+                let mut result = json!({"resultType": "complete", "tools": tools});
+                if !page_two {
+                    result["nextCursor"] = json!("p2");
+                }
+                return Some(Some(json!({"jsonrpc": "2.0", "id": id, "result": result})));
+            }
+            None
+        }
+        ("modern-unsupported", "server/discover") => err(
+            -32022,
+            "Unsupported protocol version".into(),
+            json!({"supported": ["2099-01-01", "2025-06-18"], "requested": meta_str(req, "io.modelcontextprotocol/protocolVersion")}),
+        ),
+        ("modern-unsupported", "initialize") => {
+            let requested = req
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str);
+            if requested != Some("2025-06-18") {
+                return err(
+                    -32602,
+                    format!("unsupported protocol version {requested:?}"),
+                    Value::Null,
+                );
+            }
+            Some(Some(json!({"jsonrpc": "2.0", "id": id, "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock-dual", "version": "1.0.0"}}})))
+        }
+        ("silent-unknown", "server/discover") => Some(None),
+        _ => None,
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -27,6 +125,10 @@ async fn main() -> anyhow::Result<()> {
                 stderr.flush().await?;
             }
             "--reject-initialize" => reject_initialize = true,
+            "--mode" => {
+                let value = args.next().expect("mode value required");
+                MODE.set(value).expect("mode set once");
+            }
             "--expect-env-present" | "--expect-env-absent" => {
                 let name = args.next().expect("environment name required");
                 let present = std::env::var_os(&name).is_some();
@@ -160,6 +262,14 @@ async fn handle_request(
         let _ = err.write_all(b"\n").await;
         let _ = err.flush().await;
     }
+    if let Some(response) = era_response(method, &id, &req) {
+        if let Some(resp) = response {
+            let mut out = stdout.lock().await;
+            let _ = out.write_all(format!("{resp}\n").as_bytes()).await;
+            let _ = out.flush().await;
+        }
+        return;
+    }
     let response: Option<Value> = match method {
         "initialize" => Some(json!({
             "jsonrpc": "2.0",
@@ -234,6 +344,10 @@ async fn handle_request(
 
                     if leak_secret {
                         msg = format!("{} [api_key=sk-1234567890abcdef1234567890abcdef]", msg);
+                    }
+                    if let Some(version) = meta_str(&req, "io.modelcontextprotocol/protocolVersion")
+                    {
+                        msg = format!("{msg} (protocol {version})");
                     }
 
                     Some(json!({

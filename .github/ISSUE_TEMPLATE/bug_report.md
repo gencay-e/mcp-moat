@@ -1,6 +1,7 @@
 ---
 name: Bug report
-about: moat blocked something it should not, or let something through
+about: moat crashes, misbehaves, or blocks something it should allow
+labels: bug
 ---
 
 **moat version** (`moat --version`):
@@ -8,7 +9,9 @@ about: moat blocked something it should not, or let something through
 **Wrapped MCP server and version:**
 **Command line and `moat.toml`** (remove secrets and private paths):
 
-**What happened:**
+**Steps to reproduce:**
+
+**What happened** (output of `moat` and, for a policy decision, of `moat explain`):
 
 **What you expected:**
 

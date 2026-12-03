@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.5.0 (2026-12-03)
+
+### Breaking / upgrade notes
+
+* Building from source (including `cargo install`) now requires Rust 1.88 or newer (`rust-version = "1.88"`).
+* Configuration loading now enables `#[serde(deny_unknown_fields)]` on `PolicyConfig` and `PresetConfig`. Existing `moat.toml` files with misspelled or unknown keys fail on `moat check`, `moat wrap`, and `moat codegen` with exit code `1`.
+* `moat audit verify` on an empty or whitespace-only audit log now fails closed with `FAILED (EMPTY LOG)` and exit code `1` instead of `PASSED`. Unsealed sessions checked with `--require-seal` report `FAILED (SEAL MISSING)`.
+* Relative paths in a config file (`allowed_paths`, `audit_log`, `protected_files` and `allowed_paths` of `[presets.<name>]`) are now resolved against the config file's folder instead of the working directory. `--allow` and built-in defaults keep using the working directory. A config used from another folder now guards the folder next to it; run `moat check --config <file>` to see the effective roots.
+* `mcp-moat-core`: `VerificationReport` has a `status` field and `AuditVerificationStatus` is `#[non_exhaustive]` with the new `KeyRequired` and `Incomplete` states; `AuditEvent` has a `hash_algorithm` field. Struct literals and exhaustive matches need updating. Logs written by 0.4.x still verify.
+
+### Added
+
+* Support MCP `2026-07-28`: the proxy forwards `server/discover` and stateless requests that carry their protocol version in `params._meta`, with the usual policy, DLP and token checks. Live `moat codegen` probes with `server/discover`, lists tools statelessly when the server supports `2026-07-28`, picks the newest common version from `UnsupportedProtocolVersionError` (`-32022`) data, and falls back to the `initialize` handshake (`2025-11-25` down to `2024-11-05`) for legacy servers that answer with any other error or not at all.
+* Add `scripts/conformance_diff.py`: runs the official MCP conformance suite (`@modelcontextprotocol/conformance` 0.2.0-alpha.12, spec `2025-11-25`) against the suite's reference server over stdio, directly, through `moat wrap --monitor` and through an active policy, and requires identical results except for audited policy blocks.
+* Add `schemas/moat.schema.json`, a JSON Schema for `moat.toml` validated against `PolicyConfig`.
+* Audit records name their `hash_algorithm` (`hmac-sha256` or `sha256`). `moat audit verify` reports `FAILED (KEY REQUIRED)` for a keyed log checked without `MOAT_AUDIT_KEY`, and `FAILED (INCOMPLETE)` when only the last record is cut off.
+* `moat audit checkpoint <log> [-o <file>]` writes an HMAC-signed checkpoint; `moat audit verify <log> --checkpoint <file>` reports `TAMPER DETECTED` when the log was deleted, emptied, cut back before the checkpoint, or replaced.
+* `moat explain [--config] [--preset] [--allow] [--read-only] [--require-approval] [--monitor] [--json] (--tool <name> [--args <json>] | --resource <uri>)` prints the decision for one call, the rule that made it, the checked paths and commands, and the config source. It uses the same evaluation as `wrap` (`PolicyEngine::explain_tool_call`, `explain_resource_read`).
+* Release archives and `SHA256SUMS` now include GitHub build provenance attestations.
+
+### Fixed
+
+* Stop masking MCP `progressToken` values as secrets in server output; the redaction broke progress notifications for clients. Real secret formats inside the value are still masked. Found by the conformance differential run.
+* Follow `tools/list` `nextCursor` pagination in live `moat codegen` with cycle and page-limit guards, warn when `--from-json` input contains `nextCursor`, and send the package version in `clientInfo.version`.
+* Handle late `server/discover` legacy responses after the probe timeout in live `moat codegen`: accept a successful initial `initialize` reply and retry with the advertised legacy version only if the first handshake fails.
+* Fix `moat codegen` identifier escaping and order-independent collision resolution across Python keywords, TypeScript property keys, and normalized tool or parameter names.
+* Fix TypeScript array-of-union parenthesizing, TypeScript index signatures, mixed JSON Schema `enum` literals, `additionalProperties` / `minProperties` object maps, Python docstring quote escaping, Python builtin type name shadowing (`Any`, `Literal`, `list`, and other built-in types), and PEP 484 optional-vs-nullable distinction in generated stubs.
+* Report `FAILED (TAMPER DETECTED)` instead of `EMPTY LOG` or `INCOMPLETE` when `moat audit verify --checkpoint` checks a checkpointed log that was emptied or cut back before the checkpoint.
+* Protect uncreated relative `audit_log` and `protected_files` paths consistently, including `.` segments, Windows trailing dots and spaces, and case-insensitive paths on Windows and macOS.
+* Compute UTF-8 truncation dropped-byte counts from the preserved prefix in `--max-output-bytes`.
+* Preserve `$id` targets in `--compact-schemas` when `$ref` is present and recurse into `$defs`, `definitions`, and `additionalProperties`.
+* Keep `$schema` in `--compact-schemas` unless it names the default Draft 2020-12; Draft-07, Draft 2019-09 and other dialects change how a schema is read.
+* Python stubs from `moat codegen` add a `# MCP param: <python name> -> <wire name>` comment for every parameter whose name had to change (`class` -> `class_`, `file-name` -> `file_name_2`).
+* Prepend explanatory comment lines to files generated by `moat init`.
+
 ## 0.4.0 (2026-11-19)
 
 ### Added

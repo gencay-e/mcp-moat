@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security issue (private)
+    url: https://github.com/gencay-e/mcp-moat/security/advisories/new
+    about: A policy bypass or another vulnerability. Please do not open a public issue.

@@ -333,7 +333,10 @@ impl DlpEngine {
                         || k_norm.starts_with("apikey")
                         || k_norm.starts_with("credential");
 
-                    if is_secret_key {
+                    // MCP's `progressToken` is a correlation id the client chose, not a
+                    // credential: masking it breaks progress tracking. Its value still goes
+                    // through the pattern checks below.
+                    if is_secret_key && k_norm != "progresstoken" {
                         match v {
                             Value::String(s) => {
                                 if !s.is_empty() && s != "[MCP-MOAT-REDACTED-SECRET]" {
@@ -406,6 +409,31 @@ impl Default for DlpEngine {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn progress_tokens_are_correlation_ids_not_secrets() {
+        let dlp = DlpEngine::new();
+        let mut note = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+            "params": {"progressToken": "progress-test-1", "progress": 50, "total": 100}});
+        assert_eq!(dlp.sanitize_json_value(&mut note), 0);
+        assert_eq!(note["params"]["progressToken"], "progress-test-1");
+
+        let mut request_meta =
+            json!({"_meta": {"progressToken": 7, "access_token": "abcd1234efgh"}});
+        dlp.sanitize_json_value(&mut request_meta);
+        assert_eq!(request_meta["_meta"]["progressToken"], 7);
+        assert_eq!(
+            request_meta["_meta"]["access_token"],
+            "[MCP-MOAT-REDACTED-SECRET]"
+        );
+
+        // a real secret format inside the token value is still masked
+        let mut leaked = json!({"progressToken": "ghp_0123456789abcdefghijklmnopqrstuvwxyz"});
+        assert_eq!(dlp.sanitize_json_value(&mut leaked), 1);
+        assert_eq!(leaked["progressToken"], "[MCP-MOAT-REDACTED-SECRET]");
+    }
+
     use super::*;
 
     #[test]

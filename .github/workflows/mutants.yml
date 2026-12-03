@@ -1,0 +1,47 @@
+name: Mutation testing
+
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    name: cargo-mutants on mcp-moat-core
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      MOAT_PROPTEST_CASES: "128"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants
+      - name: Mutate audit, policy, token and codegen
+        shell: bash
+        run: |
+          status=0
+          cargo mutants -p mcp-moat-core --timeout 120 \
+            -f crates/mcp-moat-core/src/audit.rs \
+            -f 'crates/mcp-moat-core/src/policy/*.rs' \
+            -f crates/mcp-moat-core/src/token.rs \
+            -f crates/mcp-moat-core/src/codegen.rs || status=$?
+          {
+            echo "## Surviving mutants"
+            echo
+            echo '```'
+            if [ -f mutants.out/missed.txt ]; then cat mutants.out/missed.txt; fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # 2 = survivors, 3 = timeouts: reported above, triaged by hand. Anything else is an error.
+          case "$status" in 0|2|3) ;; *) exit "$status" ;; esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants.out
+          path: mutants.out

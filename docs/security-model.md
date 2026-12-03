@@ -79,7 +79,7 @@ See also [`SECURITY.md`](../SECURITY.md) for vulnerability reporting and known l
 * **Direct OS syscalls made by a malicious MCP server binary** that do not pass paths through MCP tool arguments (`mcp-moat` is a protocol proxy, not an OS kernel sandbox).
 * **Filesystem TOCTOU races** between `mcp-moat`'s path check and the MCP server's subsequent `open()` syscall.
 * **Command filter evasions** (variable expansion, aliases, arbitrary wrapper scripts) that still trigger the operator prompt (or are denied under `--no-prompt`), as documented in `SECURITY.md`.
-* **Whole-file or whole-session deletion** without an external record. Full-chain recomputation remains possible when no audit key is configured.
+* **Whole-file or whole-session deletion** without a checkpoint (`moat audit checkpoint`) stored outside the log's directory. Full-chain recomputation remains possible when no audit key is configured.
 
 ## Tests
 

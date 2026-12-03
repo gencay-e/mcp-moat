@@ -1,0 +1,95 @@
+# Quickstart: moat in front of a client
+
+GUI clients start MCP servers without a terminal, so `moat` cannot ask you. Always pass
+`--no-prompt` there: everything that would need your approval is denied.
+
+Each setup below wraps the filesystem server for one project folder. Replace the paths with yours.
+With `moat` on your `PATH` the command is `moat`; otherwise give the full path to the binary
+(`moat.exe` on Windows).
+
+## Policy file
+
+All three clients can share one policy. Save it as `moat.toml` in the project folder; relative
+paths in it are resolved against that folder.
+
+```toml
+allowed_paths = ["."]
+require_approval_on_write = true
+protected_files = [".env"]
+```
+
+Check it before you start a client: `moat check --config /path/to/project/moat.toml`.
+
+## Claude Desktop
+
+Edit `claude_desktop_config.json`. It is in
+`%APPDATA%\Claude\` on Windows and `~/Library/Application Support/Claude/` on macOS.
+
+```json
+{
+  "mcpServers": {
+    "project-files": {
+      "command": "moat",
+      "args": [
+        "wrap", "--no-prompt", "--preset", "filesystem",
+        "--config", "/path/to/project/moat.toml",
+        "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/project"
+      ]
+    }
+  }
+}
+```
+
+Restart Claude Desktop. The server's tools appear under the name `project-files`.
+
+## Cursor
+
+Project setup: `.cursor/mcp.json` in the project folder (global: `~/.cursor/mcp.json`).
+
+```json
+{
+  "mcpServers": {
+    "project-files": {
+      "command": "moat",
+      "args": [
+        "wrap", "--no-prompt", "--preset", "filesystem",
+        "--config", "${workspaceFolder}/moat.toml",
+        "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "${workspaceFolder}"
+      ]
+    }
+  }
+}
+```
+
+## VS Code
+
+Workspace setup: `.vscode/mcp.json`. VS Code uses `servers` instead of `mcpServers` and wants the
+`type`.
+
+```json
+{
+  "servers": {
+    "project-files": {
+      "type": "stdio",
+      "command": "moat",
+      "args": [
+        "wrap", "--no-prompt", "--preset", "filesystem",
+        "--config", "${workspaceFolder}/moat.toml",
+        "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "${workspaceFolder}"
+      ]
+    }
+  }
+}
+```
+
+## Check that it works
+
+Ask the client to read a file outside the project, for example `~/.ssh/config`. The answer must be
+a `MCP-MOAT: IMMUTABLE_POLICY_VIOLATION` message, not the file. With `audit_log` set,
+`moat audit verify .moat/audit.jsonl` shows the call.
+
+To see a decision without a client:
+
+```bash
+moat explain --config moat.toml --preset filesystem --tool read_file --args '{"path": "/etc/passwd"}'
+```

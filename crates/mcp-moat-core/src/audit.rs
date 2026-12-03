@@ -73,7 +73,15 @@ pub struct AuditEvent {
     pub dlp_redactions: Option<usize>,
     pub prev_hash: String,
     pub entry_hash: String,
+    /// `"hmac-sha256"` (keyed with `MOAT_AUDIT_KEY`) or `"sha256"`. Absent in 0.4.x logs. Not part
+    /// of the hash: it only lets a verifier without the key report `KeyRequired`; a verifier with
+    /// the key always checks the HMAC, whatever this field says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_algorithm: Option<String>,
 }
+
+pub const HASH_ALGORITHM_HMAC: &str = "hmac-sha256";
+pub const HASH_ALGORITHM_SHA256: &str = "sha256";
 
 impl AuditEvent {
     /// Computes the cryptographic SHA-256 hash for an event over its canonical content + prev_hash
@@ -289,17 +297,71 @@ impl AuditChain {
             dlp_redactions,
             prev_hash: prev,
             entry_hash,
+            hash_algorithm: Some(
+                if self.key.is_some() {
+                    HASH_ALGORITHM_HMAC
+                } else {
+                    HASH_ALGORITHM_SHA256
+                }
+                .to_string(),
+            ),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AuditVerificationStatus {
+    /// Every record verified (and every session sealed when a seal was required).
+    Valid,
+    /// No records at all: nothing was verified.
+    Empty,
+    /// The chain is intact but a session has no `session_end` seal (`--require-seal`).
+    MissingSeal,
+    /// The log was written with `MOAT_AUDIT_KEY` and no key was supplied.
+    KeyRequired,
+    /// The last record is cut off (an interrupted write); the records before it verified.
+    Incomplete,
+    /// A record, the chain or a checkpoint does not match.
+    Tampered,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerificationReport {
     pub total_records: usize,
     pub is_valid: bool,
+    pub status: AuditVerificationStatus,
     pub tampered_sequence: Option<u64>,
     pub error_message: Option<String>,
 }
+
+impl VerificationReport {
+    pub fn status(&self) -> AuditVerificationStatus {
+        self.status
+    }
+
+    fn failed(
+        status: AuditVerificationStatus,
+        total_records: usize,
+        tampered_sequence: Option<u64>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            total_records,
+            is_valid: false,
+            status,
+            tampered_sequence,
+            error_message: Some(message.into()),
+        }
+    }
+}
+
+/// Per session: last sequence, last entry hash, sealed.
+type SessionState = HashMap<String, (u64, String, bool)>;
+/// Entry hashes seen at requested `(session, sequence)` positions.
+type SeenPositions = HashMap<(String, u64), String>;
+type ChainOutcome = (VerificationReport, SessionState, SeenPositions);
 
 /// Verifies the cryptographic SHA-256 hash-chain of an audit log stream
 pub fn verify_audit_log(
@@ -313,11 +375,25 @@ pub fn verify_audit_log_with_options(
     key: Option<&[u8]>,
     require_seal: bool,
 ) -> Result<VerificationReport, Box<dyn std::error::Error>> {
-    let mut sessions: HashMap<String, (u64, String, bool)> = HashMap::new();
-    let mut count = 0;
+    Ok(verify_chain(reader, key, require_seal, &[])?.0)
+}
 
-    for (line_index, line_res) in reader.lines().enumerate() {
-        let line = line_res?;
+/// Verifies the chain. For every `(session, sequence)` in `wanted`, returns the entry hash seen.
+fn verify_chain(
+    reader: impl io::BufRead,
+    key: Option<&[u8]>,
+    require_seal: bool,
+    wanted: &[(String, u64)],
+) -> io::Result<ChainOutcome> {
+    use AuditVerificationStatus::*;
+    let lines = reader.lines().collect::<io::Result<Vec<String>>>()?;
+    let last_record_line = lines.iter().rposition(|l| !l.trim().is_empty());
+    let mut sessions: SessionState = HashMap::new();
+    let mut seen: SeenPositions = HashMap::new();
+    let mut count = 0;
+    let done = |report, sessions, seen| Ok((report, sessions, seen));
+
+    for (line_index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -326,135 +402,331 @@ pub fn verify_audit_log_with_options(
         let event: AuditEvent = match serde_json::from_str(trimmed) {
             Ok(ev) => ev,
             Err(e) => {
-                return Ok(VerificationReport {
-                    total_records: count,
-                    is_valid: false,
-                    tampered_sequence: None,
-                    error_message: Some(format!(
-                        "Malformed audit record on line {}: {}",
-                        line_index + 1,
-                        e
-                    )),
-                });
+                let cut_off = e.is_eof() && Some(line_index) == last_record_line;
+                let (status, what) = if cut_off {
+                    (Incomplete, "Truncated last audit record")
+                } else {
+                    (Tampered, "Malformed audit record")
+                };
+                let message = format!("{what} on line {}: {}", line_index + 1, e);
+                return done(
+                    VerificationReport::failed(status, count, None, message),
+                    sessions,
+                    seen,
+                );
             }
         };
         count += 1;
 
-        match sessions.get_mut(&event.session_id) {
+        if key.is_none() && event.hash_algorithm.as_deref() == Some(HASH_ALGORITHM_HMAC) {
+            let message =
+                "Audit log is authenticated with HMAC-SHA256; set MOAT_AUDIT_KEY to verify it";
+            return done(
+                VerificationReport::failed(KeyRequired, count, None, message),
+                sessions,
+                seen,
+            );
+        }
+
+        if key.is_some() && event.hash_algorithm.as_deref() == Some(HASH_ALGORITHM_SHA256) {
+            let message = format!(
+                "Record at sequence {} is not HMAC-authenticated, but a key was supplied",
+                event.sequence
+            );
+            return done(
+                VerificationReport::failed(Tampered, count, Some(event.sequence), message),
+                sessions,
+                seen,
+            );
+        }
+
+        let tampered = |message: String| {
+            VerificationReport::failed(Tampered, count, Some(event.sequence), message)
+        };
+        let previous = sessions.get(&event.session_id).cloned();
+        match &previous {
             None => {
                 if event.sequence != 1 {
-                    return Ok(VerificationReport {
-                        total_records: count,
-                        is_valid: false,
-                        tampered_sequence: Some(event.sequence),
-                        error_message: Some(format!(
+                    return done(
+                        tampered(format!(
                             "Invalid starting sequence: expected sequence 1, found {}",
                             event.sequence
                         )),
-                    });
+                        sessions,
+                        seen,
+                    );
                 }
-
                 if event.prev_hash != GENESIS_HASH {
-                    return Ok(VerificationReport {
-                        total_records: count,
-                        is_valid: false,
-                        tampered_sequence: Some(event.sequence),
-                        error_message: Some(
+                    return done(
+                        tampered(
                             "Broken genesis hash at sequence 1: genesis hash mismatch".to_string(),
                         ),
-                    });
+                        sessions,
+                        seen,
+                    );
                 }
-
-                if !event.verify_hash_with_key(key) {
-                    return Ok(VerificationReport {
-                        total_records: count,
-                        is_valid: false,
-                        tampered_sequence: Some(event.sequence),
-                        error_message: Some(format!(
-                            "Corrupted entry hash at sequence {}: content does not match hash",
-                            event.sequence
-                        )),
-                    });
-                }
-
-                sessions.insert(
-                    event.session_id.clone(),
-                    (
-                        event.sequence,
-                        event.entry_hash.clone(),
-                        event.direction == AuditDirection::Internal
-                            && event.method == "session_end",
-                    ),
-                );
             }
             Some((last_seq, last_hash, sealed)) => {
                 if *sealed {
-                    return Ok(VerificationReport {
-                        total_records: count,
-                        is_valid: false,
-                        tampered_sequence: Some(event.sequence),
-                        error_message: Some("Event after session end".into()),
-                    });
+                    return done(
+                        tampered("Event after session end".to_string()),
+                        sessions,
+                        seen,
+                    );
                 }
                 if event.sequence != *last_seq + 1 {
-                    return Ok(VerificationReport {
-                        total_records: count,
-                        is_valid: false,
-                        tampered_sequence: Some(event.sequence),
-                        error_message: Some(format!(
+                    return done(
+                        tampered(format!(
                             "Broken sequence continuity: expected sequence {}, found {}",
                             *last_seq + 1,
                             event.sequence
                         )),
-                    });
+                        sessions,
+                        seen,
+                    );
                 }
-
                 if event.prev_hash != *last_hash {
-                    return Ok(VerificationReport {
-                        total_records: count,
-                        is_valid: false,
-                        tampered_sequence: Some(event.sequence),
-                        error_message: Some(format!(
+                    return done(
+                        tampered(format!(
                             "Broken hash chain at sequence {}: previous entry hash mismatch",
                             event.sequence
                         )),
-                    });
+                        sessions,
+                        seen,
+                    );
                 }
+            }
+        }
+        if !event.verify_hash_with_key(key) {
+            return done(
+                tampered(format!(
+                    "Corrupted entry hash at sequence {}: content does not match hash",
+                    event.sequence
+                )),
+                sessions,
+                seen,
+            );
+        }
 
-                if !event.verify_hash_with_key(key) {
-                    return Ok(VerificationReport {
-                        total_records: count,
-                        is_valid: false,
-                        tampered_sequence: Some(event.sequence),
-                        error_message: Some(format!(
-                            "Corrupted entry hash at sequence {}: content does not match hash",
-                            event.sequence
-                        )),
-                    });
-                }
+        let position = (event.session_id.clone(), event.sequence);
+        if wanted.contains(&position) {
+            seen.insert(position, event.entry_hash.clone());
+        }
+        let sealed = event.direction == AuditDirection::Internal && event.method == "session_end";
+        sessions.insert(event.session_id, (event.sequence, event.entry_hash, sealed));
+    }
 
-                *last_seq = event.sequence;
-                *last_hash = event.entry_hash.clone();
-                *sealed =
-                    event.direction == AuditDirection::Internal && event.method == "session_end";
+    if count == 0 {
+        return done(
+            VerificationReport::failed(Empty, 0, None, "Audit log contains no records"),
+            sessions,
+            seen,
+        );
+    }
+
+    if require_seal && sessions.values().any(|(_, _, sealed)| !sealed) {
+        return done(
+            VerificationReport::failed(MissingSeal, count, None, "Missing session end seal"),
+            sessions,
+            seen,
+        );
+    }
+    done(
+        VerificationReport {
+            total_records: count,
+            is_valid: true,
+            status: Valid,
+            tampered_sequence: None,
+            error_message: None,
+        },
+        sessions,
+        seen,
+    )
+}
+
+/// Last verified position of one session at checkpoint time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointSession {
+    pub session_id: String,
+    pub last_sequence: u64,
+    pub last_hash: String,
+    pub sealed: bool,
+}
+
+/// Signed snapshot of an audit log, meant to be stored outside the log's directory. Verifying
+/// the log against it detects a deleted log, a log cut back before the checkpoint and a log
+/// replaced by other sessions, which the hash chain alone cannot (see SECURITY.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditCheckpoint {
+    pub format: String,
+    pub version: u32,
+    pub created_at: String,
+    pub total_records: usize,
+    pub sessions: Vec<CheckpointSession>,
+    /// HMAC-SHA256 with `MOAT_AUDIT_KEY` over the fields above, hex encoded.
+    pub signature: String,
+}
+
+pub const CHECKPOINT_FORMAT: &str = "mcp-moat-audit-checkpoint";
+
+impl AuditCheckpoint {
+    fn signing_input(&self) -> Vec<u8> {
+        // the fields in declaration order, signature excluded; serde_json keeps struct order
+        let body = serde_json::json!([
+            self.format,
+            self.version,
+            self.created_at,
+            self.total_records,
+            self.sessions,
+        ]);
+        let mut input = b"mcp-moat audit checkpoint v1\0".to_vec();
+        input.extend_from_slice(body.to_string().as_bytes());
+        input
+    }
+
+    fn mac(&self, key: &[u8]) -> hmac::Hmac<Sha256> {
+        use hmac::{KeyInit, Mac};
+        let mut mac =
+            hmac::Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+        mac.update(&self.signing_input());
+        mac
+    }
+
+    fn signature_valid(&self, key: &[u8]) -> bool {
+        use hmac::Mac;
+        let Some(tag) = decode_hex(&self.signature) else {
+            return false;
+        };
+        self.format == CHECKPOINT_FORMAT
+            && self.version == 1
+            && self.mac(key).verify_slice(&tag).is_ok()
+    }
+}
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// Verifies the log and, if it is intact, returns a checkpoint signed with `key`.
+pub fn create_audit_checkpoint(
+    reader: impl io::BufRead,
+    key: &[u8],
+    created_at: String,
+) -> Result<AuditCheckpoint, VerificationReport> {
+    use hmac::Mac;
+    let (report, sessions, _) = verify_chain(reader, Some(key), false, &[]).map_err(|e| {
+        VerificationReport::failed(AuditVerificationStatus::Tampered, 0, None, e.to_string())
+    })?;
+    if !report.is_valid {
+        return Err(report);
+    }
+    let mut sessions: Vec<CheckpointSession> = sessions
+        .into_iter()
+        .map(
+            |(session_id, (last_sequence, last_hash, sealed))| CheckpointSession {
+                session_id,
+                last_sequence,
+                last_hash,
+                sealed,
+            },
+        )
+        .collect();
+    sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    let mut checkpoint = AuditCheckpoint {
+        format: CHECKPOINT_FORMAT.to_string(),
+        version: 1,
+        created_at,
+        total_records: report.total_records,
+        sessions,
+        signature: String::new(),
+    };
+    checkpoint.signature = checkpoint
+        .mac(key)
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(checkpoint)
+}
+
+/// Verifies the log and that it still contains every session position the checkpoint recorded.
+/// Records appended after the checkpoint are fine.
+pub fn verify_audit_log_with_checkpoint(
+    reader: impl io::BufRead,
+    key: &[u8],
+    require_seal: bool,
+    checkpoint: &AuditCheckpoint,
+) -> Result<VerificationReport, Box<dyn std::error::Error>> {
+    use AuditVerificationStatus::Tampered;
+    if !checkpoint.signature_valid(key) {
+        return Ok(VerificationReport::failed(
+            Tampered,
+            0,
+            None,
+            "Checkpoint signature does not match (wrong key or modified checkpoint)",
+        ));
+    }
+    let wanted: Vec<(String, u64)> = checkpoint
+        .sessions
+        .iter()
+        .map(|s| (s.session_id.clone(), s.last_sequence))
+        .collect();
+    let (report, _, seen) = verify_chain(reader, Some(key), require_seal, &wanted)?;
+    if !report.is_valid {
+        if !checkpoint.sessions.is_empty()
+            && (report.status == AuditVerificationStatus::Empty
+                || (report.status == AuditVerificationStatus::Incomplete
+                    && checkpoint.sessions.iter().any(|s| {
+                        seen.get(&(s.session_id.clone(), s.last_sequence)) != Some(&s.last_hash)
+                    })))
+        {
+            return Ok(VerificationReport::failed(
+                Tampered,
+                report.total_records,
+                report.tampered_sequence,
+                format!(
+                    "Audit log does not satisfy checkpoint: {}",
+                    report.error_message.as_deref().unwrap_or("missing records")
+                ),
+            ));
+        }
+        return Ok(report);
+    }
+    for session in &checkpoint.sessions {
+        match seen.get(&(session.session_id.clone(), session.last_sequence)) {
+            Some(hash) if *hash == session.last_hash => {}
+            Some(_) => {
+                return Ok(VerificationReport::failed(
+                    Tampered,
+                    report.total_records,
+                    Some(session.last_sequence),
+                    format!(
+                        "Session {} differs from the checkpoint at sequence {}",
+                        session.session_id, session.last_sequence
+                    ),
+                ))
+            }
+            None => {
+                return Ok(VerificationReport::failed(
+                    Tampered,
+                    report.total_records,
+                    None,
+                    format!(
+                        "Session {} is missing records up to checkpointed sequence {}",
+                        session.session_id, session.last_sequence
+                    ),
+                ))
             }
         }
     }
-
-    if require_seal && (sessions.is_empty() || sessions.values().any(|(_, _, sealed)| !sealed)) {
-        return Ok(VerificationReport {
-            total_records: count,
-            is_valid: false,
-            tampered_sequence: None,
-            error_message: Some("Missing session end seal".into()),
-        });
-    }
-    Ok(VerificationReport {
-        total_records: count,
-        is_valid: true,
-        tampered_sequence: None,
-        error_message: None,
-    })
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -849,10 +1121,19 @@ mod tests {
             None,
             None,
         );
-        let log_data = format!("{}\n\n{{", serde_json::to_string(&e1).unwrap());
-        let report = verify_audit_log(log_data.as_bytes()).unwrap();
+        let line = serde_json::to_string(&e1).unwrap();
+        // a final record cut off mid-write is incomplete, not tampered
+        let report = verify_audit_log(format!("{line}\n\n{{").as_bytes()).unwrap();
         assert!(!report.is_valid);
         assert_eq!(report.total_records, 1);
+        assert_eq!(report.status, AuditVerificationStatus::Incomplete);
+        assert!(report
+            .error_message
+            .unwrap()
+            .contains("Truncated last audit record on line 3"));
+        // garbage that is not a cut-off JSON object stays a tamper finding
+        let report = verify_audit_log(format!("{line}\n\nnot json").as_bytes()).unwrap();
+        assert_eq!(report.status, AuditVerificationStatus::Tampered);
         assert!(report
             .error_message
             .unwrap()
@@ -939,5 +1220,18 @@ mod keyed_contract_tests {
                 .unwrap()
                 .is_valid
         );
+    }
+
+    #[test]
+    fn empty_and_whitespace_audit_logs_fail_closed() {
+        for input in ["", "   \n\t\n"] {
+            for require_seal in [false, true] {
+                let report =
+                    verify_audit_log_with_options(input.as_bytes(), None, require_seal).unwrap();
+                assert!(!report.is_valid);
+                assert_eq!(report.total_records, 0);
+                assert_eq!(report.status(), AuditVerificationStatus::Empty);
+            }
+        }
     }
 }

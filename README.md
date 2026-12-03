@@ -74,7 +74,7 @@ For actions that need approval, `moat` asks on the terminal device directly (`/d
 
 Set `MOAT_AUDIT_KEY` to authenticate new entries with a domain-separated HMAC-SHA256. Verify with the same key using `moat audit verify <file>`; `--require-seal` also requires a final `session_end` event for every session. The wrapped server does not inherit `MOAT_AUDIT_KEY`.
 
-Without a key, an attacker who can rewrite the log can recompute its hashes. A keyed log detects changes without the key, but key loss prevents verification. Neither mode detects deletion of the whole file or a whole session without an external record. Do not treat the log as tamper-proof evidence. Previews in the log are passed through secret masking.
+Without a key, an attacker who can rewrite the log can recompute its hashes. A keyed log detects changes without the key, but key loss prevents verification. Records name their `hash_algorithm`, so verifying a keyed log without the key reports `KEY REQUIRED` instead of a tamper. A record cut off by an interrupted write at the end of the file reports `INCOMPLETE`. The chain alone cannot detect deletion of the whole file or a whole session: `moat audit checkpoint <file> -o <checkpoint.json>` writes a checkpoint signed with `MOAT_AUDIT_KEY`; keep it somewhere else, and `moat audit verify <file> --checkpoint <checkpoint.json>` then fails if the log was deleted, cut back before the checkpoint or replaced. Do not treat the log as tamper-proof evidence. Previews in the log are passed through secret masking.
 
 The chain detects changing or reordering an entry in a session.
 
@@ -169,6 +169,14 @@ Presets: `filesystem`, `git`, `fetch`, `sqlite`, `memory`, `postgres`, `playwrig
 
 `moat` reads `moat.toml` from the current directory, or the file given with `--config`.
 
+Relative paths written in the file (`allowed_paths`, `audit_log`, `protected_files` and `allowed_paths` of presets under `[presets.<name>]`) are resolved against the folder that contains the file, so a config works the same from any working directory. Paths from command-line flags such as `--allow`, and built-in defaults (`allowed_paths = ["."]` when the key is missing, the `allowed_paths` of built-in presets), stay relative to the current working directory.
+
+`schemas/moat.schema.json` is a JSON Schema for the file. Editors with TOML schema support (Taplo, Even Better TOML) validate and complete keys when the file starts with:
+
+```text
+#:schema https://raw.githubusercontent.com/gencay-e/mcp-moat/main/schemas/moat.schema.json
+```
+
 ```toml
 # Allowed root paths for filesystem access.
 allowed_paths = ["."]
@@ -240,6 +248,17 @@ moat check --config ./configs/strict.toml
 
 The command prints `Config OK: <source>` and the resolved allowed roots. It exits non-zero with a specific error when a path or regex is invalid.
 
+### Explain a decision (`moat explain`)
+
+`moat explain` shows what the policy would do with one call, without starting a server. It takes the same `--config`, `--preset`, `--allow`, `--read-only`, `--require-approval` and `--monitor` options as `wrap` and runs the same checks:
+
+```bash
+moat explain --config moat.toml --tool write_file --args '{"path": "src/main.rs", "content": "x"}'
+moat explain --config moat.toml --resource file:///home/me/project/notes.md --json
+```
+
+The output names the decision (`ALLOW`, `ASK_OPERATOR` or `BLOCK`), the rule that made it (for example `path_jail`, `unknown_tool`, `blocked_command`, `protected_file`, `read_only`), each checked path with its resolved form or the reason it was rejected, a command argument if there is one, and the config file that was used.
+
 ### Shell completions (`moat completion`)
 
 ```bash
@@ -254,6 +273,10 @@ Pipe the output to your shell's completion directory, for example:
 ```bash
 moat completion bash > ~/.local/share/bash-completion/completions/moat
 ```
+
+### MCP clients
+
+Step-by-step setups for Claude Desktop, Cursor and VS Code with a shared `moat.toml`: [docs/quickstart.md](docs/quickstart.md).
 
 ### Claude Desktop
 

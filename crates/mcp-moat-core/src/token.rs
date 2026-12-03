@@ -1,6 +1,6 @@
 use crate::policy::PolicyEngine;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// Statistics returned by a single pass of the TokenOptimizer on an outbound JSON-RPC line.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,43 +22,7 @@ impl TokenOptimizationStats {
     }
 }
 
-/// Output format for Code-Mode (Programmatic Tool Calling) schema compilation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CodegenFormat {
-    TypeScript,
-    Python,
-    CompactMarkdown,
-}
-
-impl std::str::FromStr for CodegenFormat {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "ts" | "typescript" | "d.ts" => Ok(CodegenFormat::TypeScript),
-            "py" | "python" => Ok(CodegenFormat::Python),
-            "md" | "markdown" | "compact-md" | "skill" => Ok(CodegenFormat::CompactMarkdown),
-            other => Err(format!(
-                "Unsupported codegen format '{}'. Expected: ts, python, or compact-md",
-                other
-            )),
-        }
-    }
-}
-
-/// Summary report produced when compiling MCP `tools/list` schemas into Code-Mode stubs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CodegenReport {
-    pub format: CodegenFormat,
-    pub output: String,
-    pub raw_bytes: usize,
-    pub compiled_bytes: usize,
-    pub raw_estimated_tokens: usize,
-    pub compiled_estimated_tokens: usize,
-    pub savings_percent: f64,
-    pub tools_included: usize,
-    pub tools_filtered: usize,
-}
+pub use crate::codegen::{CodegenFormat, CodegenReport};
 
 /// Safely slices a UTF-8 string up to `max_bytes` without panicking on multi-byte codepoints.
 pub fn truncate_utf8_safe(s: &str, max_bytes: usize) -> &str {
@@ -97,15 +61,49 @@ pub fn compact_description(desc: &str, max_chars: usize) -> String {
     format!("{}…", truncated.trim_end())
 }
 
-/// Recursively strips redundant JSON Schema metadata (`$schema`, `title`, `examples`, `default`)
-/// and compacts verbose property descriptions to minimize LLM prompt token overhead.
+fn schema_has_ref(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("$ref") {
+                return true;
+            }
+            map.values().any(schema_has_ref)
+        }
+        Value::Array(arr) => arr.iter().any(schema_has_ref),
+        _ => false,
+    }
+}
+
+/// Recursively strips redundant JSON Schema metadata (`$schema` when it names the default Draft
+/// 2020-12, `title`, `examples`, `default`,
+/// `$comment`, and `$id` when no `$ref` exists) and compacts verbose property descriptions.
+fn is_draft_2020_12(uri: &str) -> bool {
+    let uri = uri.trim_end_matches('#');
+    uri == "https://json-schema.org/draft/2020-12/schema"
+        || uri == "http://json-schema.org/draft/2020-12/schema"
+}
+
 fn slim_json_schema(schema: &mut Value, max_prop_desc_chars: usize) {
+    let preserve_ids = schema_has_ref(schema);
+    slim_json_schema_inner(schema, max_prop_desc_chars, preserve_ids);
+}
+
+fn slim_json_schema_inner(schema: &mut Value, max_prop_desc_chars: usize, preserve_ids: bool) {
     if let Value::Object(map) = schema {
-        map.remove("$schema");
+        // A schema without `$schema` means Draft 2020-12 in MCP; any other dialect must stay named.
+        if map
+            .get("$schema")
+            .and_then(Value::as_str)
+            .is_some_and(is_draft_2020_12)
+        {
+            map.remove("$schema");
+        }
         map.remove("title");
         map.remove("examples");
         map.remove("default");
-        map.remove("$id");
+        if !preserve_ids {
+            map.remove("$id");
+        }
         map.remove("$comment");
 
         if let Some(Value::String(desc)) = map.get_mut("description") {
@@ -117,27 +115,35 @@ fn slim_json_schema(schema: &mut Value, max_prop_desc_chars: usize) {
             }
         }
 
-        // Remove empty `required: []` or `additionalProperties` if false/redundant
+        // Remove empty `required: []`
         if let Some(Value::Array(req)) = map.get("required") {
             if req.is_empty() {
                 map.remove("required");
             }
         }
 
-        if let Some(Value::Object(props)) = map.get_mut("properties") {
-            for (_prop_name, prop_schema) in props.iter_mut() {
-                slim_json_schema(prop_schema, max_prop_desc_chars);
+        for defs_key in ["properties", "$defs", "definitions"] {
+            if let Some(Value::Object(props)) = map.get_mut(defs_key) {
+                for (_prop_name, prop_schema) in props.iter_mut() {
+                    slim_json_schema_inner(prop_schema, max_prop_desc_chars, preserve_ids);
+                }
             }
         }
 
         if let Some(items) = map.get_mut("items") {
-            slim_json_schema(items, max_prop_desc_chars);
+            slim_json_schema_inner(items, max_prop_desc_chars, preserve_ids);
+        }
+
+        if let Some(ap) = map.get_mut("additionalProperties") {
+            if ap.is_object() {
+                slim_json_schema_inner(ap, max_prop_desc_chars, preserve_ids);
+            }
         }
 
         for combinator in ["anyOf", "oneOf", "allOf"] {
             if let Some(Value::Array(arr)) = map.get_mut(combinator) {
                 for sub in arr.iter_mut() {
-                    slim_json_schema(sub, max_prop_desc_chars);
+                    slim_json_schema_inner(sub, max_prop_desc_chars, preserve_ids);
                 }
             }
         }
@@ -233,8 +239,8 @@ impl TokenOptimizer {
                             item.as_object_mut().and_then(|o| o.get_mut("text"))
                         {
                             if text.len() > limit {
-                                let excess = text.len() - limit;
                                 let safe_prefix = truncate_utf8_safe(text, limit).to_string();
+                                let excess = text.len() - safe_prefix.len();
                                 *text = format!(
                                     "{}\n...[MCP-MOAT TOKEN GUARD: truncated {} bytes (context budget: {} bytes). Refine query or use line ranges.]",
                                     safe_prefix, excess, limit
@@ -257,285 +263,14 @@ impl TokenOptimizer {
         (line.to_string(), stats)
     }
 
-    /// Compiles an MCP `tools/list` JSON payload (either full JSON-RPC response or `{"tools": [...]}`)
-    /// into compact Code-Mode declarations (TypeScript SDK, Python stubs, or Compact Markdown).
+    /// Compiles `tools/list` into Code-Mode declarations; see [`crate::codegen::render`].
     pub fn compile_code_mode(
         tools_payload: &Value,
         policy: &PolicyEngine,
         format: CodegenFormat,
     ) -> Result<CodegenReport, String> {
-        let tools_arr = tools_payload
-            .get("result")
-            .and_then(|r| r.get("tools"))
-            .and_then(|t| t.as_array())
-            .or_else(|| tools_payload.get("tools").and_then(|t| t.as_array()))
-            .or_else(|| tools_payload.as_array())
-            .ok_or_else(|| {
-                "Expected MCP tools/list JSON containing 'result.tools' or 'tools' array"
-                    .to_string()
-            })?;
-
-        let raw_serialized = serde_json::to_string(tools_arr).unwrap_or_default();
-        let raw_bytes = raw_serialized.len();
-
-        let mut allowed_tools = Vec::new();
-        let mut tools_filtered = 0usize;
-
-        for tool in tools_arr {
-            let name = tool
-                .get("name")
-                .and_then(|n| n.as_str())
-                .unwrap_or_default();
-            if name.is_empty() {
-                continue;
-            }
-            if policy.is_tool_hidden(name)
-                || (policy.config().read_only && policy.is_modifying_tool(name))
-            {
-                tools_filtered += 1;
-                continue;
-            }
-            allowed_tools.push(tool);
-        }
-
-        let output = match format {
-            CodegenFormat::TypeScript => render_typescript_sdk(&allowed_tools),
-            CodegenFormat::Python => render_python_stubs(&allowed_tools),
-            CodegenFormat::CompactMarkdown => render_compact_markdown(&allowed_tools),
-        };
-
-        let compiled_bytes = output.len();
-        let raw_estimated_tokens = raw_bytes.div_ceil(4);
-        let compiled_estimated_tokens = compiled_bytes.div_ceil(4);
-        let savings_percent = if raw_bytes > 0 && compiled_bytes < raw_bytes {
-            ((raw_bytes - compiled_bytes) as f64 / raw_bytes as f64) * 100.0
-        } else {
-            0.0
-        };
-
-        Ok(CodegenReport {
-            format,
-            output,
-            raw_bytes,
-            compiled_bytes,
-            raw_estimated_tokens,
-            compiled_estimated_tokens,
-            savings_percent,
-            tools_included: allowed_tools.len(),
-            tools_filtered,
-        })
+        crate::codegen::render(tools_payload, policy, format)
     }
-}
-
-fn sanitize_identifier(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for (i, ch) in name.chars().enumerate() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            if i == 0 && ch.is_ascii_digit() {
-                out.push('_');
-            }
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
-    if out.is_empty() {
-        "tool".to_string()
-    } else {
-        out
-    }
-}
-
-fn json_type_to_ts(prop: &Value) -> String {
-    if let Some(Value::Array(enums)) = prop.get("enum") {
-        let literals: Vec<String> = enums
-            .iter()
-            .filter_map(|v| v.as_str().map(|s| format!("\"{}\"", s)))
-            .collect();
-        if !literals.is_empty() {
-            return literals.join(" | ");
-        }
-    }
-
-    match prop.get("type").and_then(|t| t.as_str()) {
-        Some("string") => "string".to_string(),
-        Some("number") | Some("integer") => "number".to_string(),
-        Some("boolean") => "boolean".to_string(),
-        Some("array") => {
-            let item_ts = prop
-                .get("items")
-                .map(json_type_to_ts)
-                .unwrap_or_else(|| "unknown".to_string());
-            format!("{}[]", item_ts)
-        }
-        Some("object") => "Record<string, unknown>".to_string(),
-        _ => "unknown".to_string(),
-    }
-}
-
-fn json_type_to_py(prop: &Value) -> String {
-    match prop.get("type").and_then(|t| t.as_str()) {
-        Some("string") => "str".to_string(),
-        Some("integer") => "int".to_string(),
-        Some("number") => "float".to_string(),
-        Some("boolean") => "bool".to_string(),
-        Some("array") => {
-            let item_py = prop
-                .get("items")
-                .map(json_type_to_py)
-                .unwrap_or_else(|| "Any".to_string());
-            format!("list[{}]", item_py)
-        }
-        Some("object") => "dict[str, Any]".to_string(),
-        _ => "Any".to_string(),
-    }
-}
-
-fn extract_schema_props(tool: &Value) -> (Option<&Map<String, Value>>, Vec<&str>) {
-    let schema = tool.get("inputSchema");
-    let props = schema
-        .and_then(|s| s.get("properties"))
-        .and_then(|p| p.as_object());
-    let required: Vec<&str> = schema
-        .and_then(|s| s.get("required"))
-        .and_then(|r| r.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-        .unwrap_or_default();
-    (props, required)
-}
-
-fn render_typescript_sdk(tools: &[&Value]) -> String {
-    let mut lines = Vec::new();
-    lines.push(
-        "// Generated by mcp-moat from the server's tool list. Tools blocked by the policy are left out.".to_string(),
-    );
-    lines.push("declare namespace mcp {".to_string());
-
-    for tool in tools {
-        let raw_name = tool.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
-        let fn_name = sanitize_identifier(raw_name);
-        let desc = tool
-            .get("description")
-            .and_then(|d| d.as_str())
-            .map(|d| compact_description(d, 120))
-            .unwrap_or_default();
-
-        if !desc.is_empty() {
-            lines.push(format!("  /** {} */", desc));
-        }
-
-        let (props_opt, required) = extract_schema_props(tool);
-        if let Some(props) = props_opt {
-            if props.is_empty() {
-                lines.push(format!("  function {}(): Promise<unknown>;", fn_name));
-            } else {
-                let mut fields = Vec::new();
-                for (k, v) in props {
-                    let is_req = required.contains(&k.as_str());
-                    let opt_mark = if is_req { "" } else { "?" };
-                    let ts_ty = json_type_to_ts(v);
-                    fields.push(format!("{}{}: {}", k, opt_mark, ts_ty));
-                }
-                lines.push(format!(
-                    "  function {}(args: {{ {} }}): Promise<unknown>;",
-                    fn_name,
-                    fields.join("; ")
-                ));
-            }
-        } else {
-            lines.push(format!("  function {}(): Promise<unknown>;", fn_name));
-        }
-    }
-
-    lines.push("}".to_string());
-    lines.join("\n")
-}
-
-fn render_python_stubs(tools: &[&Value]) -> String {
-    let mut lines = Vec::new();
-    lines.push(
-        "# Generated by mcp-moat from the server's tool list. Tools blocked by the policy are left out.".to_string(),
-    );
-    lines.push("from typing import Any".to_string());
-    lines.push(String::new());
-
-    for tool in tools {
-        let raw_name = tool.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
-        let fn_name = sanitize_identifier(raw_name);
-        let desc = tool
-            .get("description")
-            .and_then(|d| d.as_str())
-            .map(|d| compact_description(d, 120))
-            .unwrap_or_default();
-
-        let (props_opt, required) = extract_schema_props(tool);
-        let mut req_params = Vec::new();
-        let mut opt_params = Vec::new();
-
-        if let Some(props) = props_opt {
-            for (k, v) in props {
-                let py_ident = sanitize_identifier(k);
-                let py_ty = json_type_to_py(v);
-                if required.contains(&k.as_str()) {
-                    req_params.push(format!("{}: {}", py_ident, py_ty));
-                } else {
-                    opt_params.push(format!("{}: {} | None = None", py_ident, py_ty));
-                }
-            }
-        }
-
-        req_params.extend(opt_params);
-        let sig = req_params.join(", ");
-        lines.push(format!("async def {}({}) -> Any:", fn_name, sig));
-        if !desc.is_empty() {
-            lines.push(format!("    \"\"\"{}\"\"\"", desc.replace('"', "'")));
-        }
-        lines.push("    ...".to_string());
-        lines.push(String::new());
-    }
-
-    lines.join("\n").trim_end().to_string()
-}
-
-fn render_compact_markdown(tools: &[&Value]) -> String {
-    let mut lines = Vec::new();
-    lines.push("| Tool | Arguments | Summary |".to_string());
-    lines.push("| :--- | :--- | :--- |".to_string());
-
-    for tool in tools {
-        let raw_name = tool.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
-        let desc = tool
-            .get("description")
-            .and_then(|d| d.as_str())
-            .map(|d| compact_description(d, 100))
-            .unwrap_or_default();
-
-        let (props_opt, required) = extract_schema_props(tool);
-        let args_str = if let Some(props) = props_opt {
-            let mut parts = Vec::new();
-            for (k, v) in props {
-                let is_req = required.contains(&k.as_str());
-                let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("any");
-                parts.push(format!("{}{}:{}", k, if is_req { "" } else { "?" }, ty));
-            }
-            if parts.is_empty() {
-                "-".to_string()
-            } else {
-                format!("`{}`", parts.join(", "))
-            }
-        } else {
-            "-".to_string()
-        };
-
-        lines.push(format!(
-            "| `{}` | {} | {} |",
-            raw_name,
-            args_str,
-            desc.replace('|', "\\|")
-        ));
-    }
-
-    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -618,8 +353,12 @@ mod tests {
         let tools = parsed["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "read_file");
-        // Verify $schema, title, examples were stripped
-        assert!(tools[0]["inputSchema"].get("$schema").is_none());
+        // title and examples are stripped; a Draft-07 `$schema` is kept because it changes the
+        // meaning of the schema (MCP defaults to 2020-12)
+        assert_eq!(
+            tools[0]["inputSchema"]["$schema"],
+            "http://json-schema.org/draft-07/schema#"
+        );
         assert!(tools[0]["inputSchema"].get("title").is_none());
         assert!(tools[0]["inputSchema"]["properties"]["path"]
             .get("examples")
@@ -699,5 +438,249 @@ mod tests {
         assert!(py_report
             .output
             .contains("async def read_file(path: str) -> Any:"));
+    }
+
+    #[test]
+    fn utf8_truncation_reports_exact_dropped_bytes() {
+        let cfg = PolicyConfig {
+            max_output_bytes: Some(3),
+            ..PolicyConfig::default()
+        };
+        let policy = PolicyEngine::new(cfg).unwrap();
+        // "ab🙂Z" = 2 + 4 + 1 = 7 bytes; budget 3 keeps "ab" (2 bytes) -> 5 dropped bytes.
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{ "type": "text", "text": "ab\u{1f642}Z" }]
+            }
+        });
+        let (out, stats) =
+            TokenOptimizer::optimize_line(&serde_json::to_string(&resp).unwrap(), &policy);
+        assert_eq!(stats.outputs_truncated, 1);
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        let text = parsed["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("ab\n"));
+        assert!(text.contains("truncated 5 bytes"), "got: {text}");
+    }
+
+    #[test]
+    fn schema_compaction_preserves_ids_when_refs_exist() {
+        let cfg = PolicyConfig {
+            compact_schemas: true,
+            ..PolicyConfig::default()
+        };
+        let policy = PolicyEngine::new(cfg).unwrap();
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [{
+                    "name": "lookup",
+                    "inputSchema": {
+                        "$schema": "https://json-schema.org/draft/2020-12/schema",
+                        "type": "object",
+                        "properties": {
+                            "region": { "$ref": "urn:demo:region" },
+                            "definition": {
+                                "$id": "urn:demo:region",
+                                "type": "string",
+                                "enum": ["west", "east"]
+                            }
+                        }
+                    }
+                }]
+            }
+        });
+        let (out, _) =
+            TokenOptimizer::optimize_line(&serde_json::to_string(&resp).unwrap(), &policy);
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        let schema = &parsed["result"]["tools"][0]["inputSchema"];
+        assert!(schema.get("$schema").is_none());
+        assert_eq!(schema["properties"]["definition"]["$id"], "urn:demo:region");
+    }
+
+    #[test]
+    fn codegen_handles_keywords_collisions_enums_maps_and_optional_nullability() {
+        let policy = PolicyEngine::new(PolicyConfig::default()).unwrap();
+        let payload = json!({
+            "tools": [
+                {
+                    "name": "lookup-item",
+                    "description": "Dash variant",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "class": { "type": "string" },
+                            "file-name": { "type": "string" },
+                            "file_name": { "type": "string" },
+                            "labels": {
+                                "type": "array",
+                                "items": { "type": "string", "enum": ["red", "blue"] }
+                            },
+                            "mode": { "enum": ["auto", 4, null, "a\"b"] }
+                        },
+                        "required": ["class", "labels"]
+                    }
+                },
+                {
+                    "name": "lookup_item",
+                    "description": "Underscore exact variant",
+                    "inputSchema": { "type": "object", "properties": {} }
+                },
+                {
+                    "name": "map_tool",
+                    "inputSchema": {
+                        "type": "object",
+                        "minProperties": 1,
+                        "additionalProperties": { "type": "string" }
+                    }
+                },
+                {
+                    "name": "paint",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "tone": { "type": "string" },
+                            "note": { "type": ["string", "null"] }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let ts = TokenOptimizer::compile_code_mode(&payload, &policy, CodegenFormat::TypeScript)
+            .unwrap()
+            .output;
+        assert!(ts.contains("function lookup_item_2("), "ts:\n{ts}");
+        assert!(
+            ts.contains("function lookup_item(): Promise<unknown>;"),
+            "ts:\n{ts}"
+        );
+        assert!(ts.contains("\"file-name\"?: string"), "ts:\n{ts}");
+        assert!(ts.contains("labels: (\"red\" | \"blue\")[]"), "ts:\n{ts}");
+        assert!(
+            ts.contains("mode?: \"auto\" | 4 | null | \"a\\\"b\""),
+            "ts:\n{ts}"
+        );
+        assert!(
+            ts.contains("function map_tool(args: Record<string, string>)"),
+            "ts:\n{ts}"
+        );
+
+        let py = TokenOptimizer::compile_code_mode(&payload, &policy, CodegenFormat::Python)
+            .unwrap()
+            .output;
+        assert!(py.contains("from typing import Any, Literal"), "py:\n{py}");
+        assert!(py.contains("async def lookup_item_2("), "py:\n{py}");
+        assert!(py.contains("async def lookup_item() -> Any:"), "py:\n{py}");
+        assert!(py.contains("class_: str"), "py:\n{py}");
+        assert!(py.contains("file_name_2: str = ..."), "py:\n{py}");
+        assert!(py.contains("file_name: str = ..."), "py:\n{py}");
+        assert!(
+            py.contains("labels: list[Literal[\"red\", \"blue\"]]"),
+            "py:\n{py}"
+        );
+        assert!(
+            py.contains("mode: Literal[\"auto\", 4, \"a\\\"b\"] | None = ..."),
+            "py:\n{py}"
+        );
+        assert!(
+            py.contains("async def map_tool(**kwargs: str) -> Any:"),
+            "py:\n{py}"
+        );
+        assert!(
+            py.contains("async def paint(note: str | None = ..., tone: str = ...) -> Any:"),
+            "py:\n{py}"
+        );
+    }
+
+    #[test]
+    fn compaction_keeps_non_default_schema_dialects() {
+        let policy = PolicyEngine::new(PolicyConfig {
+            compact_schemas: true,
+            always_allow_tools: vec!["t".into()],
+            ..PolicyConfig::default()
+        })
+        .unwrap();
+        for (dialect, kept) in [
+            ("https://json-schema.org/draft/2020-12/schema", false),
+            ("http://json-schema.org/draft/2020-12/schema#", false),
+            ("http://json-schema.org/draft-07/schema#", true),
+            ("https://json-schema.org/draft/2019-09/schema", true),
+            ("http://json-schema.org/draft-04/schema#", true),
+        ] {
+            let resp = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{
+                "name": "t", "inputSchema": {"$schema": dialect, "type": "object", "title": "T"}}]}});
+            let (out, _) =
+                TokenOptimizer::optimize_line(&serde_json::to_string(&resp).unwrap(), &policy);
+            let schema =
+                &serde_json::from_str::<Value>(&out).unwrap()["result"]["tools"][0]["inputSchema"];
+            assert_eq!(schema.get("$schema").is_some(), kept, "{dialect}: {schema}");
+            assert!(schema.get("title").is_none());
+        }
+    }
+
+    #[test]
+    fn python_stubs_map_renamed_parameters_to_wire_names() {
+        let policy = PolicyEngine::new(PolicyConfig {
+            always_allow_tools: vec!["lookup-item".into()],
+            ..PolicyConfig::default()
+        })
+        .unwrap();
+        let tools = json!({"tools": [{"name": "lookup-item", "inputSchema": {"type": "object",
+            "properties": {
+                "class": {"type": "string"},
+                "file-name": {"type": "string"},
+                "file_name": {"type": "string"},
+                "plain": {"type": "string"},
+                "bad\nkey": {"type": "string"}
+            }, "required": ["file-name"]}}]});
+        let out = TokenOptimizer::compile_code_mode(&tools, &policy, CodegenFormat::Python)
+            .unwrap()
+            .output;
+        for line in [
+            "# MCP param: class_ -> class",
+            "# MCP param: file_name_2 -> file-name",
+            "# MCP param: bad_key -> bad key",
+        ] {
+            assert!(out.contains(line), "missing {line:?} in:\n{out}");
+        }
+        assert!(!out.contains("-> plain"), "{out}");
+        assert!(!out.contains("file_name -> file_name"), "{out}");
+        // the comments sit between the tool comment and the def they describe
+        let def = out.find("async def lookup_item(").unwrap();
+        assert!(out.find("# MCP param: class_ -> class").unwrap() < def);
+        assert!(out.find("# MCP tool: lookup-item").unwrap() < def);
+        assert_python_parses(&out);
+    }
+
+    /// External oracle: CPython's own parser must accept the stub.
+    fn assert_python_parses(source: &str) {
+        let python = ["python3", "python"]
+            .into_iter()
+            .find(|p| {
+                std::process::Command::new(p)
+                    .arg("--version")
+                    .output()
+                    .is_ok()
+            })
+            .expect("python3 or python is needed for the codegen oracle");
+        let mut child = std::process::Command::new(python)
+            .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(source.as_bytes())
+            .unwrap();
+        assert!(
+            child.wait().unwrap().success(),
+            "ast.parse rejected:\n{source}"
+        );
     }
 }

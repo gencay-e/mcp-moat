@@ -1,8 +1,12 @@
+mod live;
+
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use mcp_moat_core::{
-    verify_audit_log_with_options, AuditDecision, AuditEvent, AuditLevel, CodegenFormat,
-    PolicyConfig, PolicyEngine, TokenOptimizer,
+    create_audit_checkpoint, verify_audit_log_with_checkpoint, verify_audit_log_with_options,
+    AuditCheckpoint, AuditDecision, AuditEvent, AuditLevel, AuditVerificationStatus, CodegenFormat,
+    Decision, Explanation, PolicyConfig, PolicyEngine, TokenOptimizer, ToolCallParams,
+    VerificationReport,
 };
 use mcp_moat_proxy::ProxyServer;
 use std::fs::File;
@@ -78,6 +82,39 @@ pub enum Commands {
         /// The MCP server command and arguments to execute
         #[arg(raw = true, required = true)]
         server_command: Vec<String>,
+    },
+
+    /// Show the policy decision for one tool call or resource read, and the rule behind it
+    #[command(group(clap::ArgGroup::new("target").required(true).args(["tool", "resource"])))]
+    Explain {
+        /// Path to custom moat.toml configuration file (defaults to ./moat.toml)
+        #[arg(long = "config", short = 'c')]
+        config: Option<PathBuf>,
+        /// Preconfigured security preset (filesystem, git, fetch, sqlite, memory, postgres, playwright)
+        #[arg(long = "preset", short = 'p')]
+        preset: Option<String>,
+        /// Allowed root directory, as for `wrap` (can specify multiple)
+        #[arg(long = "allow", short = 'a')]
+        allow: Vec<PathBuf>,
+        #[arg(long = "read-only")]
+        read_only: bool,
+        #[arg(long = "require-approval")]
+        require_approval: bool,
+        /// Explain as `wrap --monitor` would see it (decisions are logged, not enforced)
+        #[arg(long = "monitor")]
+        monitor: bool,
+        /// Print the explanation as JSON
+        #[arg(long = "json")]
+        json: bool,
+        /// Tool name of the call to explain
+        #[arg(long = "tool")]
+        tool: Option<String>,
+        /// Tool arguments as a JSON object
+        #[arg(long = "args", requires = "tool")]
+        args: Option<String>,
+        /// Resource URI of a resources/read to explain
+        #[arg(long = "resource")]
+        resource: Option<String>,
     },
 
     /// Initialize a default moat.toml configuration file
@@ -156,6 +193,20 @@ pub enum AuditCommands {
         path: PathBuf,
         #[arg(long)]
         require_seal: bool,
+        /// Also check the log against a checkpoint from `moat audit checkpoint` (needs
+        /// MOAT_AUDIT_KEY): a deleted, cut back or replaced log fails
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+    },
+
+    /// Write a checkpoint signed with MOAT_AUDIT_KEY; keep it outside the log's directory
+    Checkpoint {
+        /// Path to audit log file (default: .moat/audit.jsonl)
+        #[arg(default_value = ".moat/audit.jsonl")]
+        path: PathBuf,
+        /// Write the checkpoint to this file instead of stdout
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
     },
 
     /// Query and inspect events in an audit log
@@ -256,6 +307,144 @@ struct LoadedConfig {
     source: Option<PathBuf>,
 }
 
+/// Config file, then preset, then CLI flags: the order `wrap` and `explain` share.
+fn policy_from_cli(
+    config: Option<&Path>,
+    preset: Option<&str>,
+    allow: Vec<PathBuf>,
+    read_only: bool,
+    require_approval: bool,
+    monitor: bool,
+) -> Result<LoadedConfig> {
+    let mut loaded = load_policy_config(config)?;
+    if let Some(p_name) = preset {
+        loaded
+            .config
+            .apply_preset(p_name)
+            .with_context(|| format!("Failed to apply preset '{}'", p_name))?;
+    }
+    if !allow.is_empty() {
+        loaded.config.allowed_paths = allow;
+    }
+    if read_only {
+        loaded.config.read_only = true;
+    }
+    if require_approval {
+        loaded.config.require_approval_on_write = true;
+    }
+    if monitor {
+        loaded.config.monitor_mode = true;
+    }
+    Ok(loaded)
+}
+
+/// Prints `moat explain` output as text or JSON.
+fn print_explanation(
+    explanation: &Explanation,
+    target: (&str, &str),
+    source: Option<&Path>,
+    monitor: bool,
+    json: bool,
+) {
+    let (verdict, reason) = match &explanation.decision {
+        Decision::Allow => ("ALLOW", None),
+        Decision::Block(reason) => ("BLOCK", Some(reason.as_str())),
+        Decision::AskOperator { action_summary, .. } => {
+            ("ASK_OPERATOR", Some(action_summary.as_str()))
+        }
+    };
+    let source = source
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<built-in defaults>".to_string());
+    if json {
+        let paths: Vec<serde_json::Value> = explanation
+            .checked_paths
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "raw": p.raw,
+                    "resolved": p.resolved.as_ref().map(|r| r.display().to_string()),
+                    "error": p.error,
+                })
+            })
+            .collect();
+        let value = serde_json::json!({
+            "decision": verdict,
+            "rule": explanation.rule,
+            "reason": reason,
+            target.0: target.1,
+            "checked_paths": paths,
+            "command": explanation.command,
+            "config_source": source,
+            "monitor": monitor,
+            "enforced": !monitor,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).expect("JSON value")
+        );
+        return;
+    }
+    println!("Decision: {verdict}");
+    println!("Rule:     {}", explanation.rule);
+    if let Some(reason) = reason {
+        println!("Reason:   {reason}");
+    }
+    println!("{:<9} {}", format!("{}:", capitalize(target.0)), target.1);
+    for path in &explanation.checked_paths {
+        match (&path.resolved, &path.error) {
+            (Some(resolved), _) => println!("Path:     {} -> {}", path.raw, resolved.display()),
+            (None, Some(error)) => println!("Path:     {} -> rejected: {}", path.raw, error),
+            (None, None) => println!("Path:     {}", path.raw),
+        }
+    }
+    if let Some(command) = &explanation.command {
+        println!("Command:  {command}");
+    }
+    println!("Config:   {source}");
+    if monitor {
+        println!("Mode:     monitor (the call is logged and forwarded, not blocked)");
+    }
+}
+
+fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_default()
+}
+
+/// Path contract: relative paths written in a config file are relative to that file's folder.
+/// Only keys present in the file are touched, so built-in defaults (`allowed_paths = ["."]`,
+/// built-in presets) and CLI flags stay relative to the working directory.
+fn resolve_config_paths(config: &mut PolicyConfig, raw: &toml::Table, config_dir: &Path) {
+    let resolve = |path: &mut PathBuf| {
+        if path.is_relative() {
+            *path = config_dir.join(&*path);
+        }
+    };
+    if raw.contains_key("allowed_paths") {
+        config.allowed_paths.iter_mut().for_each(resolve);
+    }
+    if raw.contains_key("protected_files") {
+        config.protected_files.iter_mut().for_each(resolve);
+    }
+    if raw.contains_key("audit_log") {
+        config.audit_log.iter_mut().for_each(resolve);
+    }
+    let raw_presets = raw.get("presets").and_then(toml::Value::as_table);
+    for (name, preset) in config.presets.iter_mut() {
+        let has_paths = raw_presets
+            .and_then(|p| p.get(name))
+            .and_then(toml::Value::as_table)
+            .is_some_and(|p| p.contains_key("allowed_paths"));
+        if has_paths {
+            preset.allowed_paths.iter_mut().flatten().for_each(resolve);
+        }
+    }
+}
+
 fn load_policy_config(config: Option<&Path>) -> Result<LoadedConfig> {
     let cfg_path = config.unwrap_or_else(|| Path::new("moat.toml"));
     let config_present = config.is_some()
@@ -269,12 +458,19 @@ fn load_policy_config(config: Option<&Path>) -> Result<LoadedConfig> {
     let (mut policy_config, source) = if config_present {
         let content = std::fs::read_to_string(cfg_path)
             .with_context(|| format!("Failed to read config file '{}'", cfg_path.display()))?;
-        let parsed = toml::from_str::<PolicyConfig>(&content).with_context(|| {
+        let mut parsed = toml::from_str::<PolicyConfig>(&content).with_context(|| {
             format!(
                 "Failed to parse TOML in config file '{}'",
                 cfg_path.display()
             )
         })?;
+        let raw: toml::Table = content.parse().expect("parsed above");
+        let config_dir = std::path::absolute(cfg_path)
+            .with_context(|| format!("Failed to resolve config path '{}'", cfg_path.display()))?
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        resolve_config_paths(&mut parsed, &raw, &config_dir);
         (parsed, Some(cfg_path.to_path_buf()))
     } else {
         (PolicyConfig::default(), None)
@@ -296,21 +492,44 @@ fn load_policy_config(config: Option<&Path>) -> Result<LoadedConfig> {
     })
 }
 
-async fn read_codegen_response(
-    reader: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
-    id: i64,
-) -> std::io::Result<Option<serde_json::Value>> {
-    while let Some(line) = reader.next_line().await? {
-        let Ok(response) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        if response.get("id").and_then(serde_json::Value::as_i64) == Some(id)
-            && response.get("method").is_none()
-        {
-            return Ok(Some(response));
-        }
+/// `MOAT_AUDIT_KEY` as bytes; `None` when unset, an error when set but empty.
+fn audit_key() -> Result<Option<Vec<u8>>> {
+    match std::env::var_os("MOAT_AUDIT_KEY") {
+        Some(v) if v.is_empty() => anyhow::bail!("MOAT_AUDIT_KEY must not be empty"),
+        Some(v) => Ok(Some(v.as_encoded_bytes().to_vec())),
+        None => Ok(None),
     }
-    Ok(None)
+}
+
+/// Prints a verification report; exits with 1 unless the log is valid.
+fn report_verification(path: &Path, report: &VerificationReport, key: Option<&[u8]>) -> Result<()> {
+    let verdict = match report.status() {
+        AuditVerificationStatus::Valid => "PASSED",
+        AuditVerificationStatus::Empty => "FAILED (EMPTY LOG)",
+        AuditVerificationStatus::MissingSeal => "FAILED (SEAL MISSING)",
+        AuditVerificationStatus::KeyRequired => "FAILED (KEY REQUIRED)",
+        AuditVerificationStatus::Incomplete => "FAILED (INCOMPLETE)",
+        _ => "FAILED (TAMPER DETECTED)",
+    };
+    eprintln!("[moat] Audit Log Integrity Check: {}", verdict);
+    eprintln!("  Path:                  {}", path.display());
+    eprintln!("  Verified Records:      {}", report.total_records);
+    if report.is_valid {
+        let algo = if key.is_some() {
+            "HMAC-SHA256"
+        } else {
+            "SHA-256"
+        };
+        eprintln!("  Cryptographic Chain:   INTACT ({})", algo);
+        return Ok(());
+    }
+    if let Some(seq) = report.tampered_sequence {
+        eprintln!("  Tampered Sequence:     #{}", seq);
+    }
+    if let Some(err) = &report.error_message {
+        eprintln!("  Error Details:         {}", err);
+    }
+    std::process::exit(1);
 }
 
 #[tokio::main]
@@ -337,7 +556,8 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
             let default_config = PolicyConfig::default();
-            let toml_str = toml::to_string_pretty(&default_config)?;
+            let header = "# Default mcp-moat configuration (generated by `moat init`).\n# Edit allowed_paths, presets, and audit settings as needed; validate with `moat check`.\n\n";
+            let toml_str = format!("{}{}", header, toml::to_string_pretty(&default_config)?);
             std::fs::write(&path, toml_str)?;
             eprintln!(
                 "[moat] Initialized default configuration at: {}",
@@ -394,6 +614,52 @@ async fn main() -> Result<()> {
             println!("Allowed roots: {}", engine.allowed_roots_summary());
             Ok(())
         }
+        Commands::Explain {
+            config,
+            preset,
+            allow,
+            read_only,
+            require_approval,
+            monitor,
+            json,
+            tool,
+            args,
+            resource,
+        } => {
+            let loaded = policy_from_cli(
+                config.as_deref(),
+                preset.as_deref(),
+                allow,
+                read_only,
+                require_approval,
+                monitor,
+            )?;
+            let source = loaded.source.clone();
+            let policy = PolicyEngine::new(loaded.config)?;
+            let (explanation, target) = match (tool, resource) {
+                (Some(name), _) => {
+                    let arguments = args
+                        .map(|a| serde_json::from_str::<serde_json::Value>(&a))
+                        .transpose()
+                        .context("--args must be JSON")?;
+                    let call = ToolCallParams {
+                        name: name.clone(),
+                        arguments,
+                    };
+                    (policy.explain_tool_call(&call), ("tool", name))
+                }
+                (None, Some(uri)) => (policy.explain_resource_read(&uri), ("resource", uri)),
+                (None, None) => unreachable!("clap requires --tool or --resource"),
+            };
+            print_explanation(
+                &explanation,
+                (target.0, &target.1),
+                source.as_deref(),
+                monitor,
+                json,
+            );
+            Ok(())
+        }
         Commands::Completion { shell } => {
             let mut command = Cli::command();
             clap_complete::generate(shell, &mut command, "moat", &mut std::io::stdout());
@@ -419,29 +685,15 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
 
-            // Load config file if specified or default
-            let mut policy_config = load_policy_config(config.as_deref())?.config;
-
-            // Apply preset if specified before CLI overrides
-            if let Some(ref p_name) = preset {
-                policy_config
-                    .apply_preset(p_name)
-                    .with_context(|| format!("Failed to apply preset '{}'", p_name))?;
-            }
-
-            // CLI flags override config
-            if !allow.is_empty() {
-                policy_config.allowed_paths = allow;
-            }
-            if read_only {
-                policy_config.read_only = true;
-            }
-            if require_approval {
-                policy_config.require_approval_on_write = true;
-            }
-            if monitor {
-                policy_config.monitor_mode = true;
-            }
+            let mut policy_config = policy_from_cli(
+                config.as_deref(),
+                preset.as_deref(),
+                allow,
+                read_only,
+                require_approval,
+                monitor,
+            )?
+            .config;
             if let Some(path) = audit_log {
                 policy_config.audit_log = Some(path);
             }
@@ -521,11 +773,26 @@ async fn main() -> Result<()> {
                 let content = std::fs::read_to_string(&json_path).with_context(|| {
                     format!("Failed to read JSON file '{}'", json_path.display())
                 })?;
-                serde_json::from_str(&content)
-                    .with_context(|| format!("Failed to parse JSON in '{}'", json_path.display()))?
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&content).with_context(|| {
+                        format!("Failed to parse JSON in '{}'", json_path.display())
+                    })?;
+                let has_next_cursor = parsed
+                    .get("result")
+                    .and_then(|r| r.get("nextCursor"))
+                    .or_else(|| parsed.get("nextCursor"))
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|c| !c.is_empty());
+                if has_next_cursor {
+                    eprintln!(
+                        "[moat:codegen] Warning: '{}' contains a nextCursor; this static JSON snapshot may omit subsequent tool pages.",
+                        json_path.display()
+                    );
+                }
+                parsed
             } else if !server_command.is_empty() {
                 use std::process::Stdio;
-                use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                use tokio::io::AsyncBufReadExt;
                 use tokio::process::Command as TokioCommand;
 
                 let cmd = &server_command[0];
@@ -556,61 +823,14 @@ async fn main() -> Result<()> {
                     }
                 };
 
-                let handshake = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {},
-                        "clientInfo": { "name": "mcp-moat-codegen", "version": "0.1.0" }
-                    }
-                });
-                let initialized = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/initialized"
-                });
-                let tools_req = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/list"
-                });
-
                 let found_tools = async {
                     let mut stdin = child.stdin.take().context("Failed to open child stdin")?;
                     let stdout = child.stdout.take().context("Failed to open child stdout")?;
                     let mut reader = tokio::io::BufReader::new(stdout).lines();
-
-                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                        stdin.write_all(format!("{handshake}\n").as_bytes()).await?;
-                        stdin.flush().await?;
-                        let response =
-                            read_codegen_response(&mut reader, 1)
-                                .await?
-                                .with_context(|| {
-                                    format!(
-                                        "MCP server '{}' exited before returning initialize",
-                                        cmd
-                                    )
-                                })?;
-                        anyhow::ensure!(
-                            response.get("error").is_none()
-                                && response
-                                    .get("result")
-                                    .is_some_and(serde_json::Value::is_object),
-                            "MCP server '{}' rejected initialization",
-                            cmd
-                        );
-                        stdin
-                            .write_all(format!("{initialized}\n{tools_req}\n").as_bytes())
-                            .await?;
-                        stdin.flush().await?;
-                        read_codegen_response(&mut reader, 2)
-                            .await?
-                            .with_context(|| {
-                                format!("MCP server '{}' exited before returning tools/list", cmd)
-                            })
-                    })
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        live::fetch_tools(&mut stdin, &mut reader, cmd),
+                    )
                     .await
                     .map_err(|_| {
                         anyhow::anyhow!("Timed out waiting for codegen responses from '{}'", cmd)
@@ -656,50 +876,100 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Audit { action } => match action {
-            AuditCommands::Verify { path, require_seal } => {
-                if !path.exists() {
-                    eprintln!(
-                        "[moat] Error: Audit log file '{}' does not exist.",
-                        path.display()
-                    );
-                    std::process::exit(1);
-                }
-                let file = File::open(&path)
-                    .with_context(|| format!("Failed to open audit log '{}'", path.display()))?;
-                let reader = BufReader::new(file);
-
-                let key = std::env::var_os("MOAT_AUDIT_KEY");
-                if key.as_ref().is_some_and(|v| v.is_empty()) {
-                    anyhow::bail!("MOAT_AUDIT_KEY must not be empty");
-                }
-                match verify_audit_log_with_options(
-                    reader,
-                    key.as_ref().map(|v| v.as_encoded_bytes()),
-                    require_seal,
-                ) {
-                    Ok(report) => {
-                        if report.is_valid {
-                            eprintln!("[moat] Audit Log Integrity Check: PASSED");
-                            eprintln!("  Path:                  {}", path.display());
-                            eprintln!("  Verified Records:      {}", report.total_records);
-                            eprintln!("  Cryptographic Chain:   INTACT (SHA-256)");
-                            Ok(())
-                        } else {
-                            eprintln!("[moat] Audit Log Integrity Check: FAILED (TAMPER DETECTED)");
-                            eprintln!("  Path:                  {}", path.display());
-                            eprintln!("  Verified Records:      {}", report.total_records);
-                            if let Some(seq) = report.tampered_sequence {
-                                eprintln!("  Tampered Sequence:     #{}", seq);
-                            }
-                            if let Some(err) = report.error_message {
-                                eprintln!("  Error Details:         {}", err);
-                            }
+            AuditCommands::Verify {
+                path,
+                require_seal,
+                checkpoint,
+            } => {
+                let key = audit_key()?;
+                let result = match &checkpoint {
+                    Some(checkpoint_path) => {
+                        let key = key.as_deref().context(
+                            "MOAT_AUDIT_KEY is required to verify against a signed checkpoint",
+                        )?;
+                        let text = std::fs::read_to_string(checkpoint_path).with_context(|| {
+                            format!("Failed to read checkpoint '{}'", checkpoint_path.display())
+                        })?;
+                        let checkpoint: AuditCheckpoint = serde_json::from_str(&text)
+                            .with_context(|| {
+                                format!("Invalid checkpoint '{}'", checkpoint_path.display())
+                            })?;
+                        if !path.exists() {
+                            return report_verification(
+                                &path,
+                                &VerificationReport {
+                                    total_records: 0,
+                                    is_valid: false,
+                                    status: AuditVerificationStatus::Tampered,
+                                    tampered_sequence: None,
+                                    error_message: Some(format!(
+                                        "Audit log is missing, but the checkpoint records {} entries",
+                                        checkpoint.total_records
+                                    )),
+                                },
+                                Some(key),
+                            );
+                        }
+                        let reader = BufReader::new(File::open(&path).with_context(|| {
+                            format!("Failed to open audit log '{}'", path.display())
+                        })?);
+                        verify_audit_log_with_checkpoint(reader, key, require_seal, &checkpoint)
+                    }
+                    None => {
+                        if !path.exists() {
+                            eprintln!(
+                                "[moat] Error: Audit log file '{}' does not exist.",
+                                path.display()
+                            );
                             std::process::exit(1);
                         }
+                        let reader = BufReader::new(File::open(&path).with_context(|| {
+                            format!("Failed to open audit log '{}'", path.display())
+                        })?);
+                        verify_audit_log_with_options(reader, key.as_deref(), require_seal)
                     }
+                };
+                match result {
+                    Ok(report) => report_verification(&path, &report, key.as_deref()),
                     Err(e) => {
                         eprintln!("[moat] Error verifying audit log: {}", e);
                         std::process::exit(1);
+                    }
+                }
+            }
+            AuditCommands::Checkpoint { path, output } => {
+                let key = audit_key()?
+                    .context("MOAT_AUDIT_KEY is required to sign an audit checkpoint")?;
+                let reader =
+                    BufReader::new(File::open(&path).with_context(|| {
+                        format!("Failed to open audit log '{}'", path.display())
+                    })?);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                match create_audit_checkpoint(reader, &key, format!("{now}Z")) {
+                    Ok(checkpoint) => {
+                        let json = serde_json::to_string_pretty(&checkpoint)?;
+                        match output {
+                            Some(out) => {
+                                std::fs::write(&out, format!("{json}\n")).with_context(|| {
+                                    format!("Failed to write checkpoint '{}'", out.display())
+                                })?;
+                                eprintln!(
+                                    "[moat] Checkpoint of {} records in {} sessions written to {}",
+                                    checkpoint.total_records,
+                                    checkpoint.sessions.len(),
+                                    out.display()
+                                );
+                            }
+                            None => println!("{json}"),
+                        }
+                        Ok(())
+                    }
+                    Err(report) => {
+                        eprintln!("[moat] Refusing to checkpoint a log that does not verify.");
+                        report_verification(&path, &report, Some(&key))
                     }
                 }
             }

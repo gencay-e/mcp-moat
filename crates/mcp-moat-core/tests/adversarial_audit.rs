@@ -1,4 +1,6 @@
-use mcp_moat_core::audit::{verify_audit_log, AuditChain, AuditDecision, AuditDirection};
+use mcp_moat_core::audit::{
+    verify_audit_log, AuditChain, AuditDecision, AuditDirection, AuditVerificationStatus,
+};
 use mcp_moat_core::policy::validate_lexical_syntax;
 use mcp_moat_core::protocol::parse_file_uri_to_path;
 use mcp_moat_core::{Decision, DlpEngine, PolicyConfig, PolicyEngine, ToolCallParams};
@@ -485,9 +487,10 @@ fn test_adversarial_dlp_patterns() {
 
 #[test]
 fn test_adversarial_audit_log_zero_and_single_events() {
-    // 0 events
+    // 0 events must fail closed as empty (not passed)
     let report0 = verify_audit_log("".as_bytes()).unwrap();
-    assert!(report0.is_valid);
+    assert!(!report0.is_valid);
+    assert_eq!(report0.status(), AuditVerificationStatus::Empty);
     assert_eq!(report0.total_records, 0);
 
     // 1 valid event

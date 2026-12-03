@@ -25,7 +25,18 @@ async fn session(
     lines: Vec<Value>,
     expected: usize,
 ) -> Vec<Value> {
+    session_with_args(config, audit, lines, expected, &[]).await
+}
+
+async fn session_with_args(
+    config: PolicyConfig,
+    audit: Option<PathBuf>,
+    lines: Vec<Value>,
+    expected: usize,
+    mock_args: &[&str],
+) -> Vec<Value> {
     let mock_bin = common::mock_server_bin();
+    let mock_args: Vec<String> = mock_args.iter().map(|a| a.to_string()).collect();
     let (mut client_tx, proxy_rx) = tokio::io::duplex(256 * 1024);
     let (proxy_tx, client_rx) = tokio::io::duplex(256 * 1024);
     let (proxy_err_tx, _client_err_rx) = tokio::io::duplex(256 * 1024);
@@ -36,7 +47,7 @@ async fn session(
     if let Some(path) = audit {
         proxy = proxy.with_audit(path, AuditLevel::Full);
     }
-    let handle = tokio::spawn(async move { proxy.wrap_and_run(mock_bin, &[]).await });
+    let handle = tokio::spawn(async move { proxy.wrap_and_run(mock_bin, &mock_args).await });
 
     for line in &lines {
         client_tx
@@ -243,4 +254,72 @@ async fn audit_failure_answers_requests_instead_of_dropping_them() {
             json!("Request not forwarded: the audit log could not be written")
         );
     }
+}
+
+fn modern_meta() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {}
+    })
+}
+
+/// MCP 2026-07-28 is stateless: `server/discover` and `tools/call` arrive without `initialize`.
+/// The proxy forwards them with their `_meta` intact and applies policy and DLP as usual.
+#[tokio::test]
+async fn stateless_2026_07_28_requests_pass_policy_without_initialize() {
+    let jail = temp("modern-jail");
+    std::fs::create_dir_all(&jail).unwrap();
+    let jail = plain_canonical(&jail);
+    let witness = jail.join("modern-witness.txt");
+    let _ = std::fs::remove_file(&witness);
+    let mut config = PolicyConfig::default();
+    config.allowed_paths = vec![jail.clone()];
+    config.always_allow_tools = vec!["echo".to_string()];
+    config.read_only = true;
+    let lines = vec![
+        json!({"jsonrpc": "2.0", "id": "d1", "method": "server/discover",
+               "params": {"_meta": modern_meta()}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "echo", "arguments": {"message": "hi"}, "_meta": modern_meta()}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "write_file",
+                          "arguments": {"path": witness.to_string_lossy(), "content": "x"},
+                          "_meta": modern_meta()}}),
+    ];
+    let replies = session_with_args(
+        config,
+        None,
+        lines,
+        3,
+        &["--mode", "modern", "--leak-secret"],
+    )
+    .await;
+    assert_eq!(replies.len(), 3, "{replies:?}");
+
+    let discover = replies.iter().find(|r| r["id"] == "d1").unwrap();
+    assert_eq!(
+        discover["result"]["supportedVersions"],
+        json!(["2026-07-28"])
+    );
+
+    let echo = by_id(&replies, 2)["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    // the mock appends the protocol version it received in `_meta`
+    assert!(echo.starts_with("hi "), "{echo}");
+    assert!(echo.ends_with("(protocol 2026-07-28)"), "{echo}");
+    // DLP still masks the leaked key
+    assert!(!echo.contains("sk-1234567890abcdef"), "{echo}");
+    assert!(echo.contains("[MCP-MOAT-REDACTED-SECRET]"), "{echo}");
+
+    let blocked = by_id(&replies, 3);
+    assert!(
+        blocked.get("result").is_none() || blocked["result"]["isError"] == true,
+        "{blocked}"
+    );
+    assert!(
+        !witness.exists(),
+        "read-only policy must stop the stateless write"
+    );
 }

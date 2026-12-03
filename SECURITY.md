@@ -6,6 +6,23 @@ Please report vulnerabilities privately and do not open a public issue. Use GitH
 
 Supported: the latest published release.
 
+### Response times
+
+These are targets of a single maintainer, not guarantees.
+
+* Acknowledgement of a report: within 72 hours.
+* First assessment (severity, affected versions): within 7 days.
+* Fixed release, counted from the assessment: critical (policy bypass that lets a call through, audit forgery without the key) within 7 days; high within 30 days; medium and low with the next regular release.
+* The advisory is published with the fixed release. Reporters are credited unless they ask not to be.
+
+## Known issues
+
+Open points that are not design limits (those follow below):
+
+* Native macOS acceptance is open. CI runs the test suite on macOS, but the real-server check runs on Linux only.
+* File symlinks on Windows are not covered: creating one needs a privilege (error 1314) the test host does not have. Directory junctions, UNC paths and hardlinks are tested.
+* The client setups (Claude Desktop, Cursor, VS Code) in `docs/quickstart.md` are checked by hand, not in CI.
+
 ## What mcp-moat is
 
 A policy proxy between an MCP client and an MCP server on stdio. It reduces the damage a confused or manipulated agent can do through tool calls. It is not a sandbox and does not isolate the MCP server process. The wrapped server runs with your user's rights.
@@ -33,12 +50,13 @@ A policy proxy between an MCP client and an MCP server on stdio. It reduces the 
 
 **Audit log**
 * The hash chain detects changed, reordered or removed lines in the middle of a session.
-* Set `MOAT_AUDIT_KEY` to authenticate new entries with HMAC-SHA256; supply the same key when verifying. Without a key, hashes can be recomputed. `moat audit verify --require-seal` rejects sessions without a final `session_end` entry. It cannot detect deletion of a whole session or the entire file; keep an external record if that matters.
+* Set `MOAT_AUDIT_KEY` to authenticate new entries with HMAC-SHA256; supply the same key when verifying. Without a key, hashes can be recomputed. `moat audit verify --require-seal` rejects sessions without a final `session_end` entry. The chain alone cannot detect deletion of a whole session or the entire file. `moat audit checkpoint` writes an HMAC-signed checkpoint of every session's last record; stored outside the log's directory, `moat audit verify --checkpoint` detects a deleted, cut back or replaced log. Records written after the checkpoint are not covered until the next checkpoint.
 * If the audit file cannot be written, the action is not forwarded (fail closed).
 * Session IDs use 128 bits from the operating system random number generator.
 
 **Configuration**
 * `moat.toml` (and the old name `fence.toml`) and the file given with `--config` are protected. Other configuration files that the agent should not change must be listed in `protected_files`.
+* Relative paths in a config file (`allowed_paths`, `audit_log`, `protected_files`, preset `allowed_paths`) are resolved against the config file's folder. `--allow` and built-in defaults stay relative to the working directory. Check the effective roots with `moat check --config <file>`.
 
 **Platforms and presets**
 * Unix tests cover symlinks and hardlinks. Windows tests cover directory junctions, NT namespace paths and hardlinks. The ConPTY check exercises approval input and Ctrl+C cleanup of the wrapped process tree.
@@ -46,5 +64,5 @@ A policy proxy between an MCP client and an MCP server on stdio. It reduces the 
 * The Playwright preset allows navigation and snapshots without a filename. Evaluation, uploads, downloads, screenshots and snapshots with a filename require approval. The pinned Playwright server does not expose a download tool.
 
 **Supply chain**
-* Release archives come with a `SHA256SUMS` file. They are not signed.
-* CI checks the dependencies with `cargo audit` against the RustSec advisory database.
+* Release archives and `SHA256SUMS` carry a GitHub build provenance attestation (`gh attestation verify <file> --repo gencay-e/mcp-moat`). There is no separate signature.
+* CI checks the dependencies with `cargo deny` (`deny.toml`): RustSec advisories, yanked crates, licenses and crate sources.

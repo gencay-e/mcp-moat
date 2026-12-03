@@ -17,6 +17,21 @@ cargo build --release -p mcp-moat-cli
 python scripts/real_server_check.py
 ```
 
+Fuzzing needs nightly Rust and `cargo install cargo-fuzz`. The targets are in `fuzz/fuzz_targets`;
+CI runs each of them nightly (`.github/workflows/fuzz.yml`):
+
+```bash
+cd fuzz
+cargo +nightly fuzz run path_normalize -- -max_total_time=60
+```
+
+Mutation testing of `mcp-moat-core` runs weekly (`.github/workflows/mutants.yml`). Locally:
+
+```bash
+cargo install --locked cargo-mutants
+MOAT_PROPTEST_CASES=128 cargo mutants -p mcp-moat-core -f crates/mcp-moat-core/src/audit.rs
+```
+
 ## Rules
 
 * Keep a change small and focused. Add a test that fails without it.

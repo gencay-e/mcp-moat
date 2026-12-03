@@ -1,0 +1,274 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/gencay-e/mcp-moat/main/schemas/moat.schema.json",
+  "title": "moat.toml",
+  "description": "Policy configuration of mcp-moat. Unknown keys are an error.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "scrub_env": {
+      "type": "boolean",
+      "description": "Remove common credential variables before starting the wrapped server.",
+      "default": true
+    },
+    "pass_env": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Exact environment variable names that are inherited despite scrub_env."
+    },
+    "clear_env": {
+      "type": "boolean",
+      "description": "Inherit only base process variables and pass_env.",
+      "default": false
+    },
+    "allowed_paths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Folders the server may touch (path jail). Relative paths resolve against the config file's folder.",
+      "default": [
+        "."
+      ]
+    },
+    "read_only": {
+      "type": "boolean",
+      "description": "Block every modifying tool.",
+      "default": false
+    },
+    "require_approval_on_write": {
+      "type": "boolean",
+      "description": "Ask the operator before every write, also inside allowed_paths.",
+      "default": false
+    },
+    "blocked_commands": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Commands that are always blocked (tokenized match)."
+    },
+    "always_allow_tools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Tools that are allowed without a prompt (path checks still apply)."
+    },
+    "audit_log": {
+      "type": "string",
+      "description": "Path of the JSONL audit log. Relative paths resolve against the config file's folder."
+    },
+    "audit_level": {
+      "enum": [
+        "full",
+        "decisions_only",
+        "violations_only"
+      ],
+      "description": "Detail of the audit log.",
+      "default": "full"
+    },
+    "monitor_mode": {
+      "type": "boolean",
+      "description": "Log decisions without enforcing them.",
+      "default": false
+    },
+    "custom_modifying_tools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Extra tools treated as modifying."
+    },
+    "custom_always_allow_tools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Extra read-only tools that are always allowed."
+    },
+    "custom_path_keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Extra argument keys that hold file or folder paths."
+    },
+    "non_file_tools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Tools whose names look like file tools but take no path."
+    },
+    "ignore_path_keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Argument keys that never hold paths, for every tool."
+    },
+    "custom_command_keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Extra argument keys that hold commands."
+    },
+    "blocked_commands_regex": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Regular expressions for blocked commands."
+    },
+    "compact_schemas": {
+      "type": "boolean",
+      "description": "Compact tools/list schemas and descriptions.",
+      "default": false
+    },
+    "max_output_bytes": {
+      "type": "integer",
+      "description": "Byte budget per text block of tool and resource output.",
+      "minimum": 0
+    },
+    "allowed_methods": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Extra JSON-RPC methods forwarded besides the standard MCP methods."
+    },
+    "hidden_tools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Tools hidden from tools/list and blocked on tools/call."
+    },
+    "protected_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Extra files that need operator approval before a change. Relative paths resolve against the config file's folder."
+    },
+    "dlp_base64_heuristic": {
+      "type": "boolean",
+      "description": "Mask long Base64 runs in server output (also masks images and hashes).",
+      "default": false
+    },
+    "presets": {
+      "type": "object",
+      "description": "Named presets. Built-in names: filesystem, git, fetch, sqlite, memory, postgres, playwright.",
+      "additionalProperties": {
+        "$ref": "#/$defs/preset"
+      }
+    }
+  },
+  "$defs": {
+    "preset": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Overrides for one preset (moat wrap --preset <name>).",
+      "properties": {
+        "allowed_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Folders the server may touch (path jail). Relative paths resolve against the config file's folder."
+        },
+        "read_only": {
+          "type": "boolean",
+          "description": "Block every modifying tool."
+        },
+        "require_approval_on_write": {
+          "type": "boolean",
+          "description": "Ask the operator before every write, also inside allowed_paths."
+        },
+        "blocked_commands": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Commands that are always blocked (tokenized match)."
+        },
+        "blocked_commands_regex": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Regular expressions for blocked commands."
+        },
+        "always_allow_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Tools that are allowed without a prompt (path checks still apply)."
+        },
+        "custom_modifying_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra tools treated as modifying."
+        },
+        "custom_always_allow_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra read-only tools that are always allowed."
+        },
+        "custom_path_keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra argument keys that hold file or folder paths."
+        },
+        "non_file_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Tools whose names look like file tools but take no path."
+        },
+        "ignore_path_keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Argument keys that never hold paths, for every tool."
+        },
+        "custom_command_keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extra argument keys that hold commands."
+        },
+        "compact_schemas": {
+          "type": "boolean",
+          "description": "Compact tools/list schemas and descriptions."
+        },
+        "max_output_bytes": {
+          "type": "integer",
+          "description": "Byte budget per text block of tool and resource output.",
+          "minimum": 0
+        },
+        "hidden_tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Tools hidden from tools/list and blocked on tools/call."
+        }
+      }
+    }
+  }
+}

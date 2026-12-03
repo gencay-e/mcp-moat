@@ -4,6 +4,7 @@ description = "Policy engine, path jail, secret masking, and audit log chain for
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -25,3 +26,7 @@ hmac = "0.13"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+jsonschema = { version = "0.64", default-features = false }
+proptest = "1"

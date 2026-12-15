@@ -26,7 +26,10 @@ jobs:
         shell: bash
         run: |
           status=0
+          # percent_decode_repeatedly: mutating its `i += 1` loop counter gives an endless loop
+          # that pushes into a Vec until the runner runs out of memory.
           cargo mutants -p mcp-moat-core --timeout 120 \
+            --exclude-re 'percent_decode_repeatedly' \
             -f crates/mcp-moat-core/src/audit.rs \
             -f 'crates/mcp-moat-core/src/policy/*.rs' \
             -f crates/mcp-moat-core/src/token.rs \

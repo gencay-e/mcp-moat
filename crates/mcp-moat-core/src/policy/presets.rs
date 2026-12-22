@@ -2,12 +2,14 @@
 use super::*;
 
 impl PolicyConfig {
+    /// Built-in presets never set `allowed_paths` and never turn `read_only` or
+    /// `require_approval_on_write` off: they are applied after the config file and would loosen it.
     pub fn get_builtin_preset(name: &str) -> Option<PresetConfig> {
         match name.to_ascii_lowercase().as_str() {
             "filesystem" => Some(PresetConfig {
-                allowed_paths: Some(vec![PathBuf::from(".")]),
-                read_only: Some(false),
-                require_approval_on_write: Some(false),
+                allowed_paths: None,
+                read_only: None,
+                require_approval_on_write: None,
                 blocked_commands: None,
                 blocked_commands_regex: None,
                 always_allow_tools: Some(vec![
@@ -36,7 +38,7 @@ impl PolicyConfig {
             }),
             "git" => Some(PresetConfig {
                 allowed_paths: None,
-                read_only: Some(false),
+                read_only: None,
                 require_approval_on_write: None,
                 blocked_commands: Some(vec![
                     "git push --force".to_string(),
@@ -122,7 +124,7 @@ impl PolicyConfig {
             }),
             "sqlite" => Some(PresetConfig {
                 allowed_paths: None,
-                read_only: Some(false),
+                read_only: None,
                 require_approval_on_write: None,
                 blocked_commands: None,
                 blocked_commands_regex: None,
@@ -162,8 +164,8 @@ impl PolicyConfig {
             }),
             "memory" => Some(PresetConfig {
                 allowed_paths: None,
-                read_only: Some(false),
-                require_approval_on_write: Some(false),
+                read_only: None,
+                require_approval_on_write: None,
                 blocked_commands: None,
                 blocked_commands_regex: None,
                 always_allow_tools: Some(vec![

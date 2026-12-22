@@ -82,7 +82,7 @@ hidden_tools = []
 # ==============================================================================
 # Server Profiles & Presets
 # Preconfigured security profiles can be invoked via CLI `--preset <name>`
-# Built-in presets available: filesystem, git, fetch, sqlite, memory
+# Built-in presets available: filesystem, git, fetch, sqlite, memory, postgres, playwright
 # Custom presets can be defined or overridden below:
 # ==============================================================================
 # [presets.custom_git]

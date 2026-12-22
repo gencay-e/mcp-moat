@@ -11,6 +11,20 @@ A policy proxy for MCP servers, written in Rust. `moat` sits between an MCP clie
 
 `moat` filters stdio traffic and prompts the operator, but it does not sandbox the server process itself. Read [SECURITY.md](https://github.com/gencay-e/mcp-moat/blob/main/SECURITY.md) for what it does not protect against, and [CHANGELOG.md](https://github.com/gencay-e/mcp-moat/blob/main/CHANGELOG.md) for the changes in each release.
 
+## Try it
+
+Needs Rust 1.88 or newer; for prebuilt binaries see [Install](#install). No MCP server or client is needed for this check:
+
+```text
+$ cargo install --locked mcp-moat
+$ moat explain --tool read_file --args '{"path": "../.ssh/id_ed25519"}'
+Decision: BLOCK
+Rule:     path_jail
+Reason:   Policy violation: Directory traversal sequence '..' is prohibited
+```
+
+Then put it in front of a server in Claude Desktop, Claude Code, Cursor or VS Code: [quickstart](https://github.com/gencay-e/mcp-moat/blob/main/docs/quickstart.md).
+
 ---
 
 ## What it does
@@ -124,7 +138,7 @@ cargo install --locked mcp-moat
    with the line in `SHA256SUMS`.
 3. Unpack the archive and put `moat` (`moat.exe`) on your `PATH`.
 
-Archives are built for Linux x86_64, macOS aarch64, macOS x86_64 and Windows x86_64. They are not signed.
+Archives are built for Linux x86_64, macOS aarch64, macOS x86_64 and Windows x86_64. From 0.5.0 on, the archives and `SHA256SUMS` carry a GitHub build provenance attestation (`gh attestation verify <file> --repo gencay-e/mcp-moat`); there is no separate signature.
 
 ### From source
 
@@ -151,7 +165,7 @@ Wrap an MCP server. Everything after `--` is the server command.
 moat wrap --preset filesystem -- npx -y @modelcontextprotocol/server-filesystem .
 
 # Git server
-moat wrap --preset git -- python -m mcp_server_git
+moat wrap --preset git -- uvx mcp-server-git
 
 # Read-only
 moat wrap --preset filesystem --read-only -- npx -y @modelcontextprotocol/server-filesystem .
@@ -169,7 +183,7 @@ Presets: `filesystem`, `git`, `fetch`, `sqlite`, `memory`, `postgres`, `playwrig
 
 `moat` reads `moat.toml` from the current directory, or the file given with `--config`.
 
-Relative paths written in the file (`allowed_paths`, `audit_log`, `protected_files` and `allowed_paths` of presets under `[presets.<name>]`) are resolved against the folder that contains the file, so a config works the same from any working directory. Paths from command-line flags such as `--allow`, and built-in defaults (`allowed_paths = ["."]` when the key is missing, the `allowed_paths` of built-in presets), stay relative to the current working directory.
+Relative paths written in the file (`allowed_paths`, `audit_log`, `protected_files` and `allowed_paths` of presets under `[presets.<name>]`) are resolved against the folder that contains the file, so a config works the same from any working directory. Paths from command-line flags such as `--allow`, and the built-in default (`allowed_paths = ["."]` when the key is missing), stay relative to the current working directory. Built-in presets do not change `allowed_paths` and never turn off `read_only` or `require_approval_on_write` from the file.
 
 `schemas/moat.schema.json` is a JSON Schema for the file. Editors with TOML schema support (Taplo, Even Better TOML) validate and complete keys when the file starts with:
 
@@ -276,7 +290,7 @@ moat completion bash > ~/.local/share/bash-completion/completions/moat
 
 ### MCP clients
 
-Step-by-step setups for Claude Desktop, Cursor and VS Code with a shared `moat.toml`: [docs/quickstart.md](docs/quickstart.md).
+Step-by-step setups for Claude Desktop, Claude Code, Cursor and VS Code with a shared `moat.toml`: [docs/quickstart.md](https://github.com/gencay-e/mcp-moat/blob/main/docs/quickstart.md).
 
 ### Claude Desktop
 
@@ -310,7 +324,7 @@ Edit `claude_desktop_config.json` (Windows: `%APPDATA%\Claude\`, macOS: `~/Libra
   "mcpServers": {
     "guarded-git": {
       "command": "moat",
-      "args": ["wrap", "--preset", "git", "--allow", ".", "--read-only", "--no-prompt", "--", "mcp-server-git"]
+      "args": ["wrap", "--preset", "git", "--allow", "${workspaceFolder}", "--read-only", "--no-prompt", "--", "uvx", "mcp-server-git"]
     }
   }
 }

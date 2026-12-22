@@ -6,6 +6,13 @@ impl PolicyEngine {
     pub fn validate_path_secure(&self, raw_path: &str) -> Result<PathBuf> {
         // Step 1: Lexical Fast-Fail Checks (Zero I/O, prevents Windows NTLM Coercion)
         validate_lexical_syntax(raw_path)?;
+        // Home directory shorthand (`~/x`, `~user/x`): it would be checked as a relative name, but
+        // servers such as server-filesystem expand it to the home directory.
+        if percent_decode_repeatedly(raw_path.trim()).starts_with('~') {
+            return Err(MoatError::PolicyViolation(
+                "Paths starting with '~' are prohibited, use the full path".to_string(),
+            ));
+        }
         validate_path_segments(raw_path)?;
 
         let candidate = Path::new(raw_path);

@@ -9,7 +9,7 @@ With `moat` on your `PATH` the command is `moat`; otherwise give the full path t
 
 ## Policy file
 
-All three clients can share one policy. Save it as `moat.toml` in the project folder; relative
+All clients can share one policy. Save it as `moat.toml` in the project folder; relative
 paths in it are resolved against that folder.
 
 ```toml
@@ -41,6 +41,16 @@ Edit `claude_desktop_config.json`. It is in
 ```
 
 Restart Claude Desktop. The server's tools appear under the name `project-files`.
+
+## Claude Code
+
+Run this in the project folder:
+
+```bash
+claude mcp add project-files -- moat wrap --no-prompt --preset filesystem --config /path/to/project/moat.toml -- npx -y @modelcontextprotocol/server-filesystem /path/to/project
+```
+
+Check it with `claude mcp list`.
 
 ## Cursor
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.1 (2026-12-22)
+
+### Upgrade notes
+
+* Security release. If you use a built-in preset together with a config file, update: settings such as `require_approval_on_write = true` and `read_only = true` now take effect, so calls that ran before can ask for approval or be blocked.
+
+### Security
+
+* Built-in presets no longer override stricter settings from the config file. `--preset filesystem` replaced `allowed_paths` with the working directory and turned `require_approval_on_write` off; `filesystem`, `git`, `sqlite`, `memory` and `postgres` turned `read_only` off. With the documented GUI client setup and a client started from `/`, every path was inside the jail.
+* Reject paths that start with `~`. They were checked as a relative name inside the jail, but servers such as `@modelcontextprotocol/server-filesystem` expand them to the home directory.
+
 ## 0.5.0 (2026-12-03)
 
 ### Breaking / upgrade notes

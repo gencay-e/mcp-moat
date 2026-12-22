@@ -1,0 +1,24 @@
+title = "mcp-moat"
+
+[extend]
+useDefault = true
+
+# Fake values from the DLP tests. Listed one by one so that a real secret in the same file is still reported.
+[[allowlists]]
+description = "Fake secrets in DLP test data"
+regexTarget = "match"
+regexes = [
+  '''MIIabc''',
+  '''abcdefgh12345678''',
+  '''hunter2hunter2''',
+  '''gsk_A1b2C3d4E5f6G7h8I9j0K1l2''',
+  '''dGVzdERMT1dTU0VDUkVULWJhc2U2NA==''',
+  '''sk-1234567890abcdef1234567890abcdef''',
+  '''abcd1234efgh''',
+  '''SyD12345678901234567890123456789012''',
+  '''1234567890abcdef1234567890abcdef''',
+  '''AbcDefGhIjKlMnOpQrStUvWxYz12345678''',
+  '''dGVzdGJhc2U2NGtleQ''',
+  '''my_secret_api_key_456''',
+  '''audit-key-for-environment-test''',
+]

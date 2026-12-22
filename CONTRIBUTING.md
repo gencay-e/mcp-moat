@@ -13,7 +13,7 @@ cargo test --workspace
 Tests against real MCP servers need Node.js, Python and `mcp-server-git`:
 
 ```bash
-cargo build --release -p mcp-moat-cli
+cargo build --release -p mcp-moat
 python scripts/real_server_check.py
 ```
 

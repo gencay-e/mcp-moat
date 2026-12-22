@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 # Oldest Rust that builds the workspace: sha2 0.11 needs 1.88. Checked by the msrv job in CI.
 rust-version = "1.88"

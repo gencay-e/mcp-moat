@@ -5,5 +5,8 @@ use mcp_moat_core::verify_audit_log_with_options;
 
 fuzz_target!(|data: &[u8]| {
     let _ = verify_audit_log_with_options(data, None, false);
-    let _ = verify_audit_log_with_options(data, Some(b"fuzz-key"), true);
+    if data.len() > 8 {
+        let (key, log) = data.split_at(8);
+        let _ = verify_audit_log_with_options(log, Some(key), true);
+    }
 });

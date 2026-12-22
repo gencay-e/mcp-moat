@@ -993,3 +993,31 @@ fn test_dual_command_keys_blocked() {
         decision
     );
 }
+
+#[test]
+fn builtin_presets_do_not_loosen_the_configuration() {
+    for preset in [
+        "filesystem",
+        "git",
+        "fetch",
+        "sqlite",
+        "memory",
+        "postgres",
+        "playwright",
+    ] {
+        let mut config = PolicyConfig {
+            allowed_paths: vec!["/configured/root".into()],
+            read_only: true,
+            require_approval_on_write: true,
+            ..PolicyConfig::default()
+        };
+        config.apply_preset(preset).unwrap();
+        assert_eq!(
+            config.allowed_paths,
+            vec![std::path::PathBuf::from("/configured/root")],
+            "{preset}"
+        );
+        assert!(config.read_only, "{preset}");
+        assert!(config.require_approval_on_write, "{preset}");
+    }
+}

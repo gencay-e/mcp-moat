@@ -424,3 +424,25 @@ fn declaring_a_non_file_tool_does_not_unblock_path_arguments_outside_the_jail() 
     };
     assert!(matches!(e.evaluate_tool_call(&call), Decision::Block(_)));
 }
+
+/// server-filesystem expands a leading `~` to the home directory, so it is not a relative name.
+#[test]
+fn home_directory_shorthand_is_blocked() {
+    for path in [
+        "~",
+        "~/.ssh/id_rsa",
+        r"~\.ssh\id_rsa",
+        "~root/x",
+        " ~/x",
+        "%7E/x",
+    ] {
+        let decision = engine().evaluate_tool_call(&call("read_file", path));
+        assert!(
+            matches!(decision, Decision::Block(_)),
+            "{path}: {decision:?}"
+        );
+    }
+    let name = jail().join("~notes.txt");
+    let inside = engine().evaluate_tool_call(&call("read_file", &name.to_string_lossy()));
+    assert_eq!(inside, Decision::Allow);
+}

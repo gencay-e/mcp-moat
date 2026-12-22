@@ -38,8 +38,10 @@ A policy proxy between an MCP client and an MCP server on stdio. It reduces the 
 
 **Paths**
 * The jail resolves existing path components, including symlinks and Windows junctions. Existing file components are checked for hardlinks on Unix and Windows.
+* Relative paths are checked against the working directory of `moat`. A server that resolves them against another folder (server-filesystem uses its own allowed directories) can read a different file than the one checked. Give the server the same folder as `moat`, not a wider one, and start `moat` in it.
 * A path can change between the check and the use by the MCP server (time-of-check to time-of-use). This cannot be prevented from a proxy.
 * Reserved Windows device names are rejected on every platform. The list covers `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `CLOCK$`, `CONFIG$`, `COM1`-`COM9` and `LPT1`-`LPT9`, but not every reserved name. This also blocks real Linux and macOS directories with these names.
+* Paths that start with `~` are rejected, because servers may expand them to the home directory. A file whose name starts with `~` can be addressed as `./~name`.
 * Path segments that look like DOS 8.3 short names (`PROGRA~1`, `RUNNER~1`, `MOAT~1.TOM`) are rejected on every platform. This also rejects a legitimate Windows path with a short user name, and a git revision such as `HEAD~1` if it is passed in a path argument (the git preset avoids this for its own argument names).
 * The UNC and NT namespace checks are text checks. Besides `\\`, `//`, `\??\`, `/??/`, `\device\` and `/device/`, they reject `\GLOBAL??\`, `\GLOBALROOT\`, `\DosDevices\`, `\SystemRoot\`, `\BaseNamedObjects\`, `\ArcName\` and `\KernelObjects\`. Separators are normalized first, so mixed forms such as `\/?\C:\` are caught. They have not been tested against a real NTLM or SMB attack on Windows.
 

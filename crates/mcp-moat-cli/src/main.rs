@@ -416,8 +416,8 @@ fn capitalize(word: &str) -> String {
 }
 
 /// Path contract: relative paths written in a config file are relative to that file's folder.
-/// Only keys present in the file are touched, so built-in defaults (`allowed_paths = ["."]`,
-/// built-in presets) and CLI flags stay relative to the working directory.
+/// Only keys present in the file are touched, so the built-in default (`allowed_paths = ["."]`)
+/// and CLI flags stay relative to the working directory.
 fn resolve_config_paths(config: &mut PolicyConfig, raw: &toml::Table, config_dir: &Path) {
     let resolve = |path: &mut PathBuf| {
         if path.is_relative() {

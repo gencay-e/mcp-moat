@@ -2606,6 +2606,13 @@ protected_files = ["jail/protected.txt"]
         case(
             &[],
             "write_file",
+            json!({"path": in_jail("ok.txt"), "content": "KEY=[MCP-MOAT-REDACTED-SECRET]"}),
+            "BLOCK",
+            "masked_secret",
+        ),
+        case(
+            &[],
+            "write_file",
             json!({"path": in_jail("a.txt"), "content": "x", "command": "rm -rf /"}),
             "BLOCK",
             "blocked_command",

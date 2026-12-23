@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.1 (2026-12-23)
+
+Security release. Update if you use mcp-moat with cloned projects, with a Python server such as mcp-server-git, or with protected or blocked names that have a space or an accent.
+
+### Security
+
+* A carriage return between two parts of a message no longer hides a second message. Python servers read it as a new line, so a client that controls the raw bytes could send calls that were not checked or logged. Clients that use a JSON library do not produce such messages.
+* Compare names as server-filesystem does: another Unicode space (`my\u00a0notes.md`) or a decomposed accent named the same file for the server, but a new file for moat. That got around `blocked_files`, `protected_files` and the protection of the audit log for names with a space or an accent. A cloned project could also contain a symlink with such a name to `.git/config` or `.mcp.json`, which an agent then changed without approval.
+* `blocked_files` finds names that contain a percent code such as `a%20b.txt`.
+
+### Fixed
+
+* Block a write that contains `[MCP-MOAT`, the start of the placeholder `[MCP-MOAT-REDACTED-SECRET]` and of the note about cut output. An agent that read a file with a masked secret and wrote the whole file back replaced the secret by the placeholder.
+* The git preset allows the read tools `git_diff_summary` and `git_remote` of current mcp-server-git versions.
+* With the memory preset, `delete_observations` asks for approval like the other delete tools. It was always blocked.
+* `blocked_files` rejects entries with `?`, which never matched. Only `*` is a wildcard.
+
 ## 0.6.0 (2026-12-23)
 
 Security release. Update if you use mcp-moat with a git server or let an agent write files.

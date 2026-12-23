@@ -2,6 +2,10 @@ use aho_corasick::AhoCorasick;
 use regex::Regex;
 use serde_json::Value;
 
+/// The start of everything that moat puts into server output: the placeholder of a masked secret,
+/// which can be cut off, and the note about cut output.
+pub(crate) const MARKER: &str = "[MCP-MOAT";
+
 pub struct DlpEngine {
     patterns: Vec<Regex>,
     keywords: AhoCorasick,

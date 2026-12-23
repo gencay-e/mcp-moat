@@ -887,6 +887,12 @@ fn table(preset: &str) -> Vec<Row> {
             ),
             row("git_diff_staged", json!({"repo_path": jp("repo")}), "allow"),
             row(
+                "git_diff_summary",
+                json!({"repo_path": jp("repo"), "scope": "target", "target": "HEAD~1"}),
+                "allow",
+            ),
+            row("git_remote", json!({"repo_path": jp("repo")}), "allow"),
+            row(
                 "git_log",
                 json!({"repo_path": jp("repo"), "max_count": 5}),
                 "allow",
@@ -1037,6 +1043,11 @@ fn table(preset: &str) -> Vec<Row> {
                 "ask",
             ),
             row("delete_entities", json!({"entityNames": ["Alice"]}), "ask"),
+            row(
+                "delete_observations",
+                json!({"deletions": [{"entityName": "Alice", "observations": ["x"]}]}),
+                "ask",
+            ),
             row(
                 "delete_relations",
                 json!({"relations": [{"from": "Alice", "to": "Bob", "relationType": "knows"}]}),

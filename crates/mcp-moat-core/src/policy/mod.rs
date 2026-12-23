@@ -88,9 +88,9 @@ impl PolicyEngine {
         }
 
         for name in &config.blocked_files {
-            if name.trim_matches(['*', ' ', '.']).is_empty() || name.contains(['/', '\\']) {
+            if name.trim_matches(['*', ' ', '.']).is_empty() || name.contains(['/', '\\', '?']) {
                 return Err(MoatError::PolicyViolation(format!(
-                    "Invalid entry in blocked_files '{name}': give the name of a file or folder, not a path"
+                    "Invalid entry in blocked_files '{name}': give the name of a file or folder, not a path; only '*' is a wildcard"
                 )));
             }
         }
@@ -371,6 +371,23 @@ impl PolicyEngine {
                 Decision::Block(format!(
                     "Read-only policy active: modifying tool '{}' is prohibited",
                     tool_name
+                ))
+            );
+        }
+
+        // The agent read a masked or cut file and writes it back: that would replace the secret by
+        // the placeholder, or drop the rest of the file.
+        if is_write
+            && call
+                .arguments
+                .as_ref()
+                .is_some_and(|args| args.to_string().contains(crate::dlp::MARKER))
+        {
+            finish!(
+                "masked_secret",
+                Decision::Block(format!(
+                    "The arguments contain '{}', which moat puts in place of a masked secret or of cut output. Writing it would destroy the real content. Change only the other lines, for example with edit_file",
+                    crate::dlp::MARKER
                 ))
             );
         }

@@ -56,6 +56,8 @@ impl PolicyConfig {
                     "git_branch".to_string(),
                     "git_diff_unstaged".to_string(),
                     "git_diff_staged".to_string(),
+                    "git_diff_summary".to_string(),
+                    "git_remote".to_string(),
                     // Local, recoverable operations. git_push, git_reset, git_merge and git_checkout
                     // are classified as modifying but not authorized: they ask the operator. A
                     // checkout can bring in a moat.toml, .mcp.json or .claude from another branch.
@@ -177,6 +179,7 @@ impl PolicyConfig {
                     "create_entities".to_string(),
                     "create_relations".to_string(),
                     "delete_entities".to_string(),
+                    "delete_observations".to_string(),
                     "delete_relations".to_string(),
                     "add_observations".to_string(),
                 ]),
@@ -189,6 +192,7 @@ impl PolicyConfig {
                     "create_entities".to_string(),
                     "create_relations".to_string(),
                     "delete_entities".to_string(),
+                    "delete_observations".to_string(),
                     "delete_relations".to_string(),
                     "add_observations".to_string(),
                 ]),

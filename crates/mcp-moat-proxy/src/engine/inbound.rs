@@ -49,6 +49,9 @@ where
         }
         match line_res {
             Ok(line) => {
+                // Some servers (Python) also end a line at a carriage return, and would read a
+                // part of this message as a message of its own that was never checked.
+                let line = line.replace('\r', " ");
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;

@@ -1519,8 +1519,104 @@ fn blocked_files_cannot_be_read_written_or_renamed() {
         assert!(matches!(read(&config, "app/.env.prod"), Decision::Block(_)));
     }
 
-    for wrong in ["", "*", "app/.env", "a\\b"] {
+    for wrong in ["", "*", "app/.env", "a\\b", "a?.txt"] {
         config.blocked_files = vec![wrong.to_string()];
         assert!(PolicyEngine::new(config.clone()).is_err(), "{wrong:?}");
+    }
+}
+
+#[test]
+fn another_spelling_of_a_name_is_the_same_file() {
+    let dir = ScratchDir::new("spelling");
+    let path = |name: &str| dir.path().join(name);
+    std::fs::create_dir_all(path("my logs")).unwrap();
+    std::fs::create_dir_all(path("My Vault")).unwrap();
+    for file in [
+        "my passwords.txt",
+        "Schl\u{fc}ssel.txt",
+        "my notes.md",
+        "My Vault/a",
+        "a%20b.txt",
+        "free text.md",
+    ] {
+        std::fs::write(path(file), "x").unwrap();
+    }
+    let config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        blocked_files: [
+            "my passwords.txt",
+            "schl\u{fc}ssel*",
+            "my vault",
+            "a%20b.txt",
+        ]
+        .map(String::from)
+        .to_vec(),
+        protected_files: vec![path("my notes.md")],
+        audit_log: Some(path("my logs/audit.jsonl")),
+        ..PolicyConfig::default()
+    };
+    let decide = |tool: &str, file: &str| {
+        decide_in(
+            &config,
+            tool,
+            serde_json::json!({ "path": path(file), "content": "x" }),
+        )
+    };
+    for file in [
+        "my passwords.txt",
+        "my\u{a0}passwords.txt",
+        "my\u{202f}passwords.txt",
+        "Schl\u{fc}ssel.txt",
+        "Schlu\u{308}ssel.txt",
+        "My\u{a0}Vault/a",
+        "My\u{3000}Vault/new",
+        "a%20b.txt",
+    ] {
+        assert!(
+            matches!(decide("read_file", file), Decision::Block(_)),
+            "{file}"
+        );
+    }
+    for file in ["my\u{a0}notes.md", "my\u{2009}logs/audit.jsonl"] {
+        assert!(
+            matches!(decide("write_file", file), Decision::AskOperator { .. }),
+            "{file}"
+        );
+    }
+    let args = serde_json::json!({ "source": path("my\u{a0}logs"), "destination": path("l2") });
+    assert!(matches!(
+        decide_in(&config, "move_file", args),
+        Decision::AskOperator { .. }
+    ));
+    for file in ["free text.md", "free\u{a0}text.md", "new \u{e9}.txt"] {
+        assert_eq!(decide("write_file", file), Decision::Allow, "{file}");
+    }
+
+    #[cfg(unix)]
+    {
+        // a symlink to the outside under another spelling
+        std::os::unix::fs::symlink("/etc", path("my link")).unwrap();
+        // characters that compose to an ASCII one
+        std::fs::create_dir_all(path(".git")).unwrap();
+        std::fs::write(path(".git/config"), "x").unwrap();
+        for (on_disk, ascii) in [
+            ("\u{212a}EY.md", "KEY.md"),
+            ("a\u{37e}b.md", "a;b.md"),
+            ("a\u{1fef}b.md", "a`b.md"),
+        ] {
+            std::os::unix::fs::symlink(".git/config", path(on_disk)).unwrap();
+            for file in [on_disk, ascii] {
+                assert!(
+                    matches!(decide("write_file", file), Decision::AskOperator { .. }),
+                    "{file}"
+                );
+            }
+        }
+        for file in ["my link/passwd", "my\u{a0}link/passwd", "my\u{a0}link"] {
+            assert!(
+                matches!(decide("read_file", file), Decision::Block(_)),
+                "{file}"
+            );
+        }
     }
 }

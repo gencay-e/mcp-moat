@@ -1,5 +1,7 @@
 //! Path jail: secure resolution against the allowed roots and lexical path checks.
 use super::*;
+use std::ffi::{OsStr, OsString};
+use unicode_normalization::UnicodeNormalization;
 
 impl PolicyEngine {
     /// Hardened path validation: Lexical fast-fail, component-by-component symlink check, inode check
@@ -50,6 +52,7 @@ impl PolicyEngine {
                         missing_segments.push(segment.to_os_string());
                         continue;
                     }
+                    let segment = &name_on_disk(&verified_prefix, segment)?;
                     verified_prefix.push(segment);
 
                     let has_descendants = components[index + 1..]
@@ -149,7 +152,7 @@ impl PolicyEngine {
                 .into_iter()
                 .fold(canonical_ancestor, |path, segment| path.join(segment))
         } else {
-            absolute_target.canonicalize()?
+            verified_prefix.canonicalize()?
         };
 
         if !self.is_within_allowed_roots(&final_canonical) {
@@ -194,13 +197,14 @@ impl PolicyEngine {
             let Component::Normal(name) = part else {
                 return None;
             };
-            let name = percent_decode_repeatedly(&name.to_string_lossy());
-            let plain = name.trim_end_matches([' ', '.']).to_lowercase();
+            let name = name.to_string_lossy();
+            let plain = |name: &str| spelling(name).trim_end_matches([' ', '.']).to_lowercase();
+            let names = [plain(&name), plain(&percent_decode_repeatedly(&name))];
             self.config
                 .blocked_files
                 .iter()
-                .any(|pattern| matches_name(&pattern.to_lowercase(), &plain))
-                .then_some(name)
+                .any(|pattern| names.iter().any(|name| matches_name(&plain(pattern), name)))
+                .then(|| name.into_owned())
         })
     }
 
@@ -348,8 +352,50 @@ fn path_comparison_key(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// One spelling for names that a server can take for the same file: composed characters, and a
+/// normal space for every Unicode space. server-filesystem compares names like this.
+fn spelling(name: &str) -> String {
+    name.nfc()
+        .map(|c| match c {
+            '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}' => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// The name in `folder` that a server can open for `segment`: `segment` itself, or if there is no
+/// such file, the one with the same `spelling`.
+fn name_on_disk(folder: &Path, segment: &OsStr) -> Result<OsString> {
+    // Plain ASCII names need the lookup too: the Kelvin sign U+212A composes to `K`.
+    if folder.join(segment).symlink_metadata().is_ok() {
+        return Ok(segment.to_os_string());
+    }
+    let wanted = spelling(&segment.to_string_lossy());
+    let mut found = None;
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if spelling(&name.to_string_lossy()) == wanted && found.replace(name).is_some() {
+            return Err(MoatError::PolicyViolation(
+                "Several files differ from this name only in the spelling of spaces or accents. Use the exact name.".to_string(),
+            ));
+        }
+    }
+    Ok(found.unwrap_or_else(|| segment.to_os_string()))
+}
+
 pub(super) fn same_file_or_path(a: &Path, b: &Path) -> bool {
-    match (absolute_normalized_path(a), absolute_normalized_path(b)) {
+    let normalized = |path| {
+        absolute_normalized_path(path).map(|path| match path.to_str() {
+            Some(text) => PathBuf::from(spelling(text)),
+            None => path,
+        })
+    };
+    match (normalized(a), normalized(b)) {
         #[cfg(windows)]
         (Some(a), Some(b)) => path_comparison_key(&a) == path_comparison_key(&b),
         #[cfg(target_os = "macos")]

@@ -357,3 +357,31 @@ async fn prompts_get_checks_path_arguments() {
     }
     assert_eq!(by_id(&replies, 5)["error"]["code"], json!(-32602));
 }
+
+/// Python servers end a line at `\r` too. A message between two of them must not reach the server
+/// as a line of its own.
+#[tokio::test]
+async fn carriage_returns_do_not_reach_the_server() {
+    let policy = PolicyEngine::new(PolicyConfig::default()).unwrap();
+    let (mut client_tx, proxy_rx) = tokio::io::duplex(64 * 1024);
+    let (proxy_tx, client_rx) = tokio::io::duplex(64 * 1024);
+    let (proxy_err_tx, _err_rx) = tokio::io::duplex(64 * 1024);
+    let proxy = ProxyServer::with_console(policy, None).with_io(proxy_rx, proxy_tx, proxy_err_tx);
+    let bin = common::mock_server_bin();
+    let handle = tokio::spawn(async move { proxy.wrap_and_run(bin, &[]).await });
+    let hidden = r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#;
+    let line = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{{\"x\":\r{hidden}\r}}}}\r\n"
+    );
+    client_tx.write_all(line.as_bytes()).await.unwrap();
+    let mut framed = FramedRead::new(client_rx, LinesCodec::new());
+    let reply = tokio::time::timeout(Duration::from_secs(5), framed.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["id"], json!(1), "one message, read as a whole");
+    drop(client_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+}

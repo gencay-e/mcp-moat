@@ -227,6 +227,146 @@ pub(super) fn extract_paths_with_ignored_keys(
     }
 }
 
+/// Argument names whose values are text. Text is only treated as a path if it is exactly the
+/// absolute path of an existing file.
+const TEXT_KEYS: [&str; 19] = [
+    "content",
+    "contents",
+    "text",
+    "body",
+    "query",
+    "message",
+    "pattern",
+    "regex",
+    "glob",
+    "prompt",
+    "description",
+    "title",
+    "comment",
+    "sql",
+    "data",
+    "oldtext",
+    "newtext",
+    "oldstring",
+    "newstring",
+];
+
+/// Argument names whose values are a command. The command filter handles a string or a list of
+/// strings: it blocks the call or asks the operator. Anything nested deeper is searched for paths.
+const COMMAND_KEYS: [&str; 14] = [
+    "command",
+    "cmd",
+    "commandline",
+    "exec",
+    "program",
+    "line",
+    "args",
+    "arguments",
+    "parameters",
+    "params",
+    "script",
+    "code",
+    "input",
+    "expression",
+];
+
+/// Adds every value that is a path by its form, whatever its argument is called.
+pub(super) fn extract_evident_paths(
+    val: &serde_json::Value,
+    paths: &mut Vec<String>,
+    ignore_keys: &[String],
+    is_text: bool,
+) {
+    match val {
+        serde_json::Value::String(s) => {
+            // Leading spaces or percent-encoding would make an absolute path look relative.
+            let trimmed = s.trim();
+            let decoded = percent_decode_repeatedly(trimmed);
+            for candidate in [trimmed, decoded.as_str()] {
+                if is_evident_path(candidate, is_text) {
+                    push_path_candidate(paths, candidate, &None, false);
+                    break;
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                extract_evident_paths(item, paths, ignore_keys, is_text);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let k_norm = k.to_lowercase().replace(['_', '-'], "");
+                if ignore_keys
+                    .iter()
+                    .any(|ik| ik.to_lowercase().replace(['_', '-'], "") == k_norm)
+                    || (COMMAND_KEYS.contains(&k_norm.as_str())
+                        && !extract_strings_from_value(v).is_empty()
+                        && !v
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|i| !i.is_string())))
+                {
+                    continue;
+                }
+                extract_evident_paths(v, paths, ignore_keys, TEXT_KEYS.contains(&k_norm.as_str()));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `C:/x` or `C:\x`.
+pub(super) fn has_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// `\Users\x`, but not a regular expression such as `\d+`.
+fn has_rooted_backslash_path(s: &str) -> bool {
+    s.strip_prefix('\\')
+        .and_then(|rest| rest.split(['/', '\\']).next())
+        .is_some_and(|first| !first.is_empty() && Path::new("/").join(first).exists())
+}
+
+/// `//server/share` or `//?/C:/x`, but not a comment (`// text`) or a short XPath (`//button`).
+fn is_unc_with_slashes(s: &str) -> bool {
+    s.strip_prefix("//").is_some_and(|rest| {
+        rest.split_once(['/', '\\'])
+            .is_some_and(|(server, _)| !server.is_empty() && !server.contains(' '))
+    })
+}
+
+/// `~/x`, `../x`, `file:/x`, a drive or UNC path, or an absolute path whose first component
+/// exists. The last condition keeps API routes (`/v1/users`) and XPath (`//button`) out. In a
+/// text argument only the absolute path of an existing file counts.
+fn is_evident_path(s: &str, is_text: bool) -> bool {
+    if s.is_empty() || s.contains('\n') {
+        return false;
+    }
+    if is_text {
+        let path = Path::new(s);
+        return path.is_absolute() && path.is_file();
+    }
+    if has_drive_prefix(s)
+        || s.to_ascii_lowercase().starts_with("file:/")
+        || s.starts_with("\\\\")
+        || (cfg!(windows) && (has_rooted_backslash_path(s) || is_unc_with_slashes(s)))
+        || s == "~"
+        || s.starts_with("~/")
+        || s.starts_with("~\\")
+        || (has_traversal_component(s) && !is_http_url(s))
+    {
+        return true;
+    }
+    s.starts_with('/')
+        && s.split('/')
+            .find(|segment| !segment.is_empty())
+            .is_some_and(|first| Path::new("/").join(first).exists())
+}
+
 pub fn extract_all_path_arguments(call: &ToolCallParams, custom_keys: &[String]) -> Vec<String> {
     extract_all_path_arguments_ignoring(call, custom_keys, &[])
 }

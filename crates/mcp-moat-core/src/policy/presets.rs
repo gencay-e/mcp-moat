@@ -56,12 +56,12 @@ impl PolicyConfig {
                     "git_branch".to_string(),
                     "git_diff_unstaged".to_string(),
                     "git_diff_staged".to_string(),
-                    // Local, recoverable operations. git_push, git_reset and git_merge are
-                    // classified as modifying but not authorized: they ask the operator.
+                    // Local, recoverable operations. git_push, git_reset, git_merge and git_checkout
+                    // are classified as modifying but not authorized: they ask the operator. A
+                    // checkout can bring in a moat.toml, .mcp.json or .claude from another branch.
                     "git_add".to_string(),
                     "git_commit".to_string(),
                     "git_create_branch".to_string(),
-                    "git_checkout".to_string(),
                 ]),
                 custom_modifying_tools: Some(vec![
                     "git_commit".to_string(),
@@ -247,6 +247,28 @@ impl PolicyConfig {
             }
             _ => None,
         }
+    }
+
+    /// True if a built-in preset names this tool, so its arguments are known.
+    pub(super) fn is_builtin_preset_tool(tool_name: &str) -> bool {
+        [
+            "filesystem",
+            "git",
+            "fetch",
+            "sqlite",
+            "memory",
+            "postgres",
+            "playwright",
+        ]
+        .into_iter()
+        .filter_map(Self::get_builtin_preset)
+        .any(|preset| {
+            [&preset.always_allow_tools, &preset.custom_modifying_tools]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|tool| tool == tool_name)
+        })
     }
 
     pub fn apply_preset(&mut self, name: &str) -> Result<()> {

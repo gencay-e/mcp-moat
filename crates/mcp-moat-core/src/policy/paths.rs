@@ -13,6 +13,17 @@ impl PolicyEngine {
                 "Paths starting with '~' are prohibited, use the full path".to_string(),
             ));
         }
+        // " /etc/x" and "%2fetc%2fx" would be checked as relative names inside the jail, while a
+        // server that trims or decodes its input opens the absolute path.
+        let separators = ['/', '\\'];
+        let decoded = percent_decode_repeatedly(raw_path.trim());
+        if (!raw_path.starts_with(separators) && decoded.starts_with(separators))
+            || (!has_drive_prefix(raw_path) && has_drive_prefix(&decoded))
+        {
+            return Err(MoatError::PolicyViolation(
+                "Absolute paths with leading spaces or percent-encoding are prohibited".to_string(),
+            ));
+        }
         validate_path_segments(raw_path)?;
 
         let candidate = Path::new(raw_path);
@@ -156,26 +167,86 @@ impl PolicyEngine {
             ));
         }
 
+        // The name in the call counts as well as the resolved one: `.env` can be a symlink.
+        for path in [&final_canonical, &absolute_target] {
+            if let Some(name) = self.blocked_name(path) {
+                return Err(MoatError::PolicyViolation(format!(
+                    "'{name}' is listed in blocked_files and must not be read or changed"
+                )));
+            }
+        }
+
         Ok(final_canonical)
     }
 
+    /// The part of `path` below the allowed folder that matches an entry of `blocked_files`.
+    fn blocked_name(&self, path: &Path) -> Option<String> {
+        if self.config.blocked_files.is_empty() {
+            return None;
+        }
+        let below_root = self
+            .canonical_allowed_roots
+            .iter()
+            .chain(&self.config.allowed_paths)
+            .find_map(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path);
+        below_root.components().find_map(|part| {
+            let Component::Normal(name) = part else {
+                return None;
+            };
+            let name = percent_decode_repeatedly(&name.to_string_lossy());
+            let plain = name.trim_end_matches([' ', '.']).to_lowercase();
+            self.config
+                .blocked_files
+                .iter()
+                .any(|pattern| matches_name(&pattern.to_lowercase(), &plain))
+                .then_some(name)
+        })
+    }
+
+    /// True if `path` is an allowed folder itself, or a folder above the audit log or an entry of
+    /// `protected_files` (which has the `--config` file). Renaming it would give the file a path
+    /// that is not protected.
+    pub(super) fn contains_protected_target(&self, path: &Path) -> bool {
+        self.is_allowed_root(path)
+            || self
+                .config
+                .protected_files
+                .iter()
+                .chain(&self.config.audit_log)
+                .filter_map(|protected| absolute_normalized_path(protected))
+                .any(|protected| {
+                    protected
+                        .ancestors()
+                        .skip(1)
+                        .any(|folder| same_file_or_path(folder, path))
+                })
+    }
+
+    fn is_allowed_root(&self, path: &Path) -> bool {
+        path.canonicalize()
+            .is_ok_and(|canonical| self.canonical_allowed_roots.contains(&canonical))
+    }
+
+    /// A protected file, or an allowed folder itself (against renaming and deletion).
     pub fn is_protected_target(&self, path: &Path) -> bool {
+        self.is_allowed_root(path) || self.is_protected_file(path)
+    }
+
+    pub(super) fn is_protected_file(&self, path: &Path) -> bool {
         if is_protected_system_file(path) {
             return true;
         }
-        if self
-            .config
-            .protected_files
-            .iter()
-            .any(|protected| same_file_or_path(path, protected))
-        {
+        if self.config.protected_files.iter().any(|protected| {
+            // An entry that is a folder protects everything in it.
+            same_file_or_path(path, protected)
+                || (protected.is_dir()
+                    && path
+                        .ancestors()
+                        .skip(1)
+                        .any(|folder| same_file_or_path(folder, protected)))
+        }) {
             return true;
-        }
-        // Protect the jail/allowed root directory itself from direct modification or deletion
-        if let Ok(c) = path.canonicalize() {
-            if self.canonical_allowed_roots.iter().any(|root| root == &c) {
-                return true;
-            }
         }
         if let Some(audit_path) = &self.config.audit_log {
             if same_file_or_path(path, audit_path) {
@@ -527,4 +598,24 @@ pub fn validate_lexical_syntax(path_str: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// True if `name` matches `pattern`, in which `*` stands for any characters.
+fn matches_name(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = parts.collect();
+    let Some(last) = parts.pop() else {
+        return rest.is_empty();
+    };
+    for part in parts {
+        let Some(at) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[at + part.len()..];
+    }
+    rest.ends_with(last)
 }

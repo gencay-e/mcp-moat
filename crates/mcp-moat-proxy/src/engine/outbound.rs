@@ -15,7 +15,18 @@ pub(super) async fn run<W>(
         LinesCodec::new_with_max_length(MAX_FRAME_LIMIT),
     );
 
-    while let Some(line_res) = framed_out.next().await {
+    // After an error the stream ends once, but it can be read on after a line that was too long:
+    // one large result must not end the session.
+    let mut skipped_line = false;
+    loop {
+        let line_res = match framed_out.next().await {
+            Some(line_res) => line_res,
+            None if skipped_line => {
+                skipped_line = false;
+                continue;
+            }
+            None => break,
+        };
         match line_res {
             Ok(line) => {
                 let trimmed = line.trim();
@@ -66,6 +77,7 @@ pub(super) async fn run<W>(
                 let _ = out.flush().await;
             }
             Err(LinesCodecError::MaxLineLengthExceeded) => {
+                skipped_line = true;
                 error!("Server stdout frame exceeded 16MB limit");
                 log_outbound(
                     AuditDirection::Outbound,

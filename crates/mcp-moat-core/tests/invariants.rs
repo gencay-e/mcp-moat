@@ -28,6 +28,10 @@ fn jail() -> PathBuf {
     for d in ["sub", "repo", ".git", ".ssh"] {
         std::fs::create_dir_all(p.join(d)).unwrap();
     }
+    // git tools refuse a repository path that does not exist
+    for f in ["a.txt", ".git/config"] {
+        std::fs::write(p.join(f), "").unwrap();
+    }
     let c = p.canonicalize().unwrap();
     let s = c.to_string_lossy();
     PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
@@ -912,12 +916,12 @@ fn table(preset: &str) -> Vec<Row> {
                 json!({"repo_path": jp("repo"), "branch_name": "feature/x"}),
                 "allow",
             ),
+            // modifying, not authorized by the preset
             row(
                 "git_checkout",
                 json!({"repo_path": jp("repo"), "branch_name": "main"}),
-                "allow",
+                "ask",
             ),
-            // modifying, not authorized by the preset
             row("git_push", json!({"repo_path": jp("repo")}), "ask"),
             row("git_reset", json!({"repo_path": jp("repo")}), "ask"),
             row(
@@ -1631,7 +1635,7 @@ fn preset_ignore_keys_do_not_leak_to_other_tools() {
         "git_checkout",
         json!({"repo_path": jp("repo"), "branch_name": "feature/x"}),
     ));
-    assert!(is_allow(&d), "{d:?}");
+    assert!(is_ask(&d), "{d:?}");
     let d = e.evaluate_tool_call(&call("frobnicate", json!({"target": "/etc/passwd"})));
     assert!(is_block(&d), "{d:?}");
     let d = e.evaluate_tool_call(&call(

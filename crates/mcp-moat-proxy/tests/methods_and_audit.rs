@@ -323,3 +323,37 @@ async fn stateless_2026_07_28_requests_pass_policy_without_initialize() {
         "read-only policy must stop the stateless write"
     );
 }
+
+/// A server can read files to build a prompt (`git_commit_message` of mcp-server-git), so the
+/// path arguments of `prompts/get` are checked too.
+#[tokio::test]
+async fn prompts_get_checks_path_arguments() {
+    let jail = temp("prompt-jail");
+    std::fs::create_dir_all(&jail).unwrap();
+    let jail = plain_canonical(&jail);
+    let outside = jail.parent().unwrap().to_path_buf();
+    let config = PolicyConfig {
+        allowed_paths: vec![jail.clone()],
+        ..PolicyConfig::default()
+    };
+    let get = |id: u64, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": "prompts/get", "params": params});
+    let replies = session(
+        config,
+        None,
+        vec![
+            get(1, json!({"name": "p", "arguments": {"repo_path": outside}})),
+            get(2, json!({"name": "p", "arguments": {"repo_path": jail}})),
+            get(3, json!({"name": "p", "arguments": {"topic": "a/b tests"}})),
+            get(4, json!({"name": "p"})),
+            get(5, json!({"arguments": {}})),
+        ],
+        5,
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&jail);
+    assert_eq!(by_id(&replies, 1)["error"]["code"], json!(-32001));
+    for id in 2..=4 {
+        assert_ne!(by_id(&replies, id)["error"]["code"], json!(-32001), "{id}");
+    }
+    assert_eq!(by_id(&replies, 5)["error"]["code"], json!(-32602));
+}

@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 mod arguments;
 mod commands;
 mod config;
+mod git;
 mod paths;
 mod presets;
 mod tools;
@@ -16,6 +17,7 @@ mod tools;
 pub use arguments::*;
 pub use commands::*;
 pub use config::*;
+use git::{is_git_tool, is_repository_argument};
 pub use paths::*;
 pub use tools::*;
 
@@ -85,6 +87,14 @@ impl PolicyEngine {
             compiled_blocked_regexes.push(re);
         }
 
+        for name in &config.blocked_files {
+            if name.trim_matches(['*', ' ', '.']).is_empty() || name.contains(['/', '\\']) {
+                return Err(MoatError::PolicyViolation(format!(
+                    "Invalid entry in blocked_files '{name}': give the name of a file or folder, not a path"
+                )));
+            }
+        }
+
         Ok(Self {
             config,
             canonical_allowed_roots,
@@ -137,7 +147,22 @@ impl PolicyEngine {
         if let Some(keys) = self.config.tool_ignore_path_keys.get(&call.name) {
             ignore.extend(keys.iter().cloned());
         }
-        extract_all_path_arguments_ignoring(call, &self.config.custom_path_keys, &ignore)
+        let mut paths =
+            extract_all_path_arguments_ignoring(call, &self.config.custom_path_keys, &ignore);
+
+        // moat knows the argument names of the standard and preset tools. Any other tool may take
+        // a path under a name moat does not know (`document`, `image`), so there a value that
+        // clearly is a path is checked too.
+        if !is_standard_file_tool(&call.name)
+            && !self.is_non_file_tool(&call.name)
+            && !PolicyConfig::is_builtin_preset_tool(&call.name)
+        {
+            if let Some(args) = &call.arguments {
+                ignore.extend(self.config.custom_command_keys.iter().cloned());
+                extract_evident_paths(args, &mut paths, &ignore, false);
+            }
+        }
+        paths
     }
 
     pub fn extract_command_argument(&self, call: &ToolCallParams) -> Option<String> {
@@ -183,6 +208,34 @@ impl PolicyEngine {
                 )
             }
         }
+    }
+
+    /// `prompts/get`: a server can read files to build a prompt, so its path arguments have to be
+    /// in the jail, and a folder must not use a git directory with another name than `.git`.
+    pub fn evaluate_prompt_get(&self, prompt: &ToolCallParams) -> Decision {
+        if prompt.arguments.as_ref().is_some_and(|a| !a.is_object()) {
+            return Decision::Block("'arguments' of a prompt must be a JSON object".to_string());
+        }
+        for raw in self.extract_all_path_arguments(prompt) {
+            match self.validate_path_secure(&raw) {
+                Ok(path) if path.is_dir() => {
+                    if let Some(reason) = self.git_directory_reason(&path, &raw) {
+                        return Decision::Block(reason);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => return Decision::Block(err.to_string()),
+            }
+        }
+        Decision::Allow
+    }
+
+    fn git_directory_reason(&self, path: &Path, raw: &str) -> Option<String> {
+        let fake = self.find_unprotected_git_dir(path)?;
+        Some(format!(
+            "'{raw}' uses the git directory '{}', which is not named .git; its settings can run commands",
+            fake.display()
+        ))
     }
 
     /// Evaluates whether an incoming tool call is permitted, requires prompt, or is blocked.
@@ -272,6 +325,25 @@ impl PolicyEngine {
                         error: Some(err.to_string()),
                     });
                     finish!("path_jail", Decision::Block(err.to_string()));
+                }
+            }
+        }
+
+        // A git tool runs git with the settings of the repository it is given.
+        let is_git = is_git_tool(tool_name);
+        if is_git {
+            // A repository moved there after this check would not have been checked.
+            for (path, raw) in &resolved_paths {
+                if !path.exists() && is_repository_argument(call, raw) {
+                    finish!(
+                        "git_directory",
+                        Decision::Block(format!("The repository '{raw}' does not exist"))
+                    );
+                }
+            }
+            for (path, raw) in resolved_paths.iter().filter(|(path, _)| path.is_dir()) {
+                if let Some(reason) = self.git_directory_reason(path, raw) {
+                    finish!("git_directory", Decision::Block(reason));
                 }
             }
         }
@@ -374,7 +446,12 @@ impl PolicyEngine {
 
         if is_write {
             for (resolved_path, raw_str) in &resolved_paths {
-                if self.is_protected_target(resolved_path) {
+                // The folder a git tool works in is not what it modifies.
+                let is_git_folder = is_git && resolved_path.is_dir();
+                if self.is_protected_file(resolved_path)
+                    || (!is_git_folder && self.contains_protected_target(resolved_path))
+                    || (!is_git && self.is_git_directory_write(resolved_path, tool_name))
+                {
                     finish!(
                         "protected_file",
                         Decision::AskOperator {

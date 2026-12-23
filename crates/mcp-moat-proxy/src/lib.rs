@@ -19,7 +19,7 @@ impl DenyCause {
     pub(crate) fn tool_reason(self) -> &'static str {
         match self {
             DenyCause::OperatorRejected => "Action was rejected by operator in prompt",
-            DenyCause::NoPrompt => "Approval required (protected file or unlisted tool), but --no-prompt is set, so the call was denied",
+            DenyCause::NoPrompt => "Approval required (protected file, command, unlisted tool or require_approval_on_write), but --no-prompt is set, so the call was denied",
             DenyCause::NoTerminal => "Approval required, but no terminal was available for the approval prompt, so the call was denied",
         }
     }

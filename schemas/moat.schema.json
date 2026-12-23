@@ -155,6 +155,13 @@
       },
       "description": "Extra files that need operator approval before a change. Relative paths resolve against the config file's folder."
     },
+    "blocked_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Names of files and folders that no call may read or change. '*' stands for any characters."
+    },
     "dlp_base64_heuristic": {
       "type": "boolean",
       "description": "Mask long Base64 runs in server output (also masks images and hashes).",

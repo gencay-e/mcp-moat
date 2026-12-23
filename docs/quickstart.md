@@ -15,8 +15,12 @@ paths in it are resolved against that folder.
 ```toml
 allowed_paths = ["."]
 require_approval_on_write = true
-protected_files = [".env"]
 ```
+
+With `require_approval_on_write` and `--no-prompt` the agent can only read. Remove that line to let it
+change files in the project folder; writes to `.env`, `.git`, `.mcp.json`, `.claude` and similar files
+stay denied. The agent can read every file in the folder, including `.env`, and only values in a
+known secret format are masked. Add `blocked_files = [".env"]` to stop that. Keep other secrets outside the folder.
 
 Check it before you start a client: `moat check --config /path/to/project/moat.toml`.
 

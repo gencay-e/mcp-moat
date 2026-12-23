@@ -15,49 +15,57 @@ impl DlpEngine {
         let patterns = vec![
             // Private Keys (PKCS#1, PKCS#8, OpenSSH, PGP, etc.) - non-capturing group
             Regex::new(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----").unwrap(),
+            // Only the beginning (`head`): the marker, headers such as `Proc-Type:` and Base64 lines
+            Regex::new(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----\s+(?:[A-Za-z-]+: [^\n]*\s+)*(?:[A-Za-z0-9+/=]{16,}(?:\s+|\z))+(?:[A-Za-z0-9+/=]+\z)?").unwrap(),
+            // Only the end (`tail`)
+            Regex::new(r"(?:[A-Za-z0-9+/=]{16,}\s+)*[A-Za-z0-9+/=]+\s+-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----").unwrap(),
             // AWS Access Key ID, including temporary session credentials (ASIA...)
-            Regex::new(r"\b(AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])(AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b").unwrap(),
             // GitHub Personal Access Token
-            Regex::new(r"\bghp_[0-9a-zA-Z]{36}\b").unwrap(),
-            Regex::new(r"\bgithub_pat_[0-9a-zA-Z_]{70,95}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])ghp_[0-9a-zA-Z]{36}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])github_pat_[0-9a-zA-Z_]{70,95}\b").unwrap(),
             // OpenAI project, service-account and admin keys
-            Regex::new(r"\bsk-proj-[A-Za-z0-9_-]{20,}\b").unwrap(),
-            Regex::new(r"\bsk-svcacct-[A-Za-z0-9_-]{20,}\b").unwrap(),
-            Regex::new(r"\bsk-admin-[A-Za-z0-9_-]{20,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])sk-proj-[A-Za-z0-9_-]{20,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])sk-svcacct-[A-Za-z0-9_-]{20,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])sk-admin-[A-Za-z0-9_-]{20,}\b").unwrap(),
             // DeepSeek API keys (sk- followed by 32 hex characters)
-            Regex::new(r"\bsk-[0-9a-f]{32}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])sk-[0-9a-f]{32}\b").unwrap(),
             // Perplexity API keys (pplx-...)
-            Regex::new(r"\bpplx-[A-Za-z0-9]{20,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])pplx-[A-Za-z0-9]{20,}\b").unwrap(),
             // Voyage AI keys: standalone (pa-...) and Atlas (al-, al-eu-, al-us-...)
-            Regex::new(r"\bpa-[A-Za-z0-9_-]{40,}\b").unwrap(),
-            Regex::new(r"\bal-[A-Za-z0-9_-]{40,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])pa-[A-Za-z0-9_-]{40,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])al-[A-Za-z0-9_-]{40,}\b").unwrap(),
             // Cohere tokens (co_...)
-            Regex::new(r"\bco_[A-Za-z0-9]{40,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])co_[A-Za-z0-9]{40,}\b").unwrap(),
             // Generic Secret keys (e.g. OpenAI sk-..., Anthropic sk-ant-..., Moonshot/Qwen sk-...)
-            Regex::new(r"\bsk-[a-zA-Z0-9_-]{20,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])sk-[a-zA-Z0-9_-]{20,}\b").unwrap(),
             // Stripe API Keys (sk_live_..., rk_live_..., sk_test_..., rk_test_...)
-            Regex::new(r"\b(sk|rk)_(live|test)_[0-9a-zA-Z]{24,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])(sk|rk)_(live|test)_[0-9a-zA-Z]{24,}\b").unwrap(),
             // GitHub OAuth and User Tokens (gho_..., ghu_..., ghs_..., ghr_...)
-            Regex::new(r"\b(gho|ghu|ghs|ghr)_[0-9a-zA-Z]{36}\b").unwrap(),
-            Regex::new(r"\bxox[baprs]-[0-9a-zA-Z-]{24,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])(gho|ghu|ghs|ghr)_[0-9a-zA-Z]{36}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])xox[baprs]-[0-9a-zA-Z-]{24,}\b").unwrap(),
             // Google AI / Cloud API Keys (AIza...)
-            Regex::new(r"\bAIza[0-9a-zA-Z_-]{30,40}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])AIza[0-9a-zA-Z_-]{30,40}\b").unwrap(),
             // Groq API keys (gsk_...)
-            Regex::new(r"\bgsk_[0-9a-zA-Z]{20,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])gsk_[0-9a-zA-Z]{20,}\b").unwrap(),
             // Hugging Face Tokens (hf_...)
-            Regex::new(r"\bhf_[0-9a-zA-Z]{34}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])hf_[0-9a-zA-Z]{34}\b").unwrap(),
             // GitLab Personal Access Tokens (glpat-...)
-            Regex::new(r"\bglpat-[0-9a-zA-Z_-]{20,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])glpat-[0-9a-zA-Z_-]{20,}\b").unwrap(),
             // NPM Access Tokens (npm_...)
-            Regex::new(r"\bnpm_[0-9a-zA-Z]{32,36}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])npm_[0-9a-zA-Z]{32,36}\b").unwrap(),
             // PyPI API Tokens (pypi-...)
-            Regex::new(r"\bpypi-AgEIcHlwaS5vcmc[0-9a-zA-Z-_]{50,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])pypi-AgEIcHlwaS5vcmc[0-9a-zA-Z-_]{50,}\b").unwrap(),
             // Bearer authorization tokens
-            Regex::new(r"(?i)\bBearer\s+[a-zA-Z0-9_\-\.]{25,}\b").unwrap(),
+            Regex::new(r"(?i)(?:\b|\\[nrt])Bearer\s+[a-zA-Z0-9_\-\.]{25,}\b").unwrap(),
             // Generic Password/Secret assignments in env style with named capture groups
             Regex::new(
-                r#"(?i)\b(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|passwd|password)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>['"]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<vq>['"]?)(?P<val>[^\s'"]{8,})(?P<vq2>['"]?)"#,
+                r#"(?i)(?P<esc>\b|\\[nrt])(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|passwd|password)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>['"]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<vq>['"]?)(?P<val>[^\s'"]{8,})(?P<vq2>['"]?)"#,
             ).unwrap(),
+            // `SMTP_PASS=...`, `DB_PWD=...`; upper case only, `render_pass` is ordinary code
+            Regex::new(r#"(?:\b|\\[nrt])(?P<env>[A-Z0-9_]*_(?:PASS|PWD))=['"]?(?P<val>[^\s'"/][^\s'"]{5,})"#).unwrap(),
+            // Password in a connection string: scheme://user:password@host
+            Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s:/@'"]*:(?P<val>[^\s/@'"]{3,})@"#).unwrap(),
             // Mistral API keys: 32 alphanumeric characters without a prefix, gated by "mistral" context
             Regex::new(r"(?i)\bmistral[a-z0-9_.\-]{0,40}\b[^\n]{0,80}?(?P<val>\b[A-Za-z0-9]{32}\b)").unwrap(),
             // Cohere tokens without the co_ prefix: 40 alphanumerics, gated by "cohere" context
@@ -131,6 +139,11 @@ impl DlpEngine {
             "credential",
             "credentials",
             "keys",
+            "_pass",
+            "-pass",
+            "_pwd",
+            "-pwd",
+            "://",
         ];
 
         let keywords = AhoCorasick::builder()
@@ -216,11 +229,20 @@ impl DlpEngine {
         for pattern in &self.patterns {
             let replaced = pattern.replace_all(&sanitized, |caps: &regex::Captures| {
                 if let (Some(key), Some(sep)) = (caps.name("key"), caps.name("sep")) {
+                    // `password: Optional[str]` and `api_key = os.environ[...]` are code, not secrets.
+                    if caps
+                        .name("vq")
+                        .is_none_or(|quote| quote.as_str().is_empty())
+                        && is_code_expression(key.as_str(), &caps["val"])
+                    {
+                        return caps[0].to_string();
+                    }
                     // Keep the name, quotes and spacing, so that `"KEY": "value"` stays readable.
                     redaction_count += 1;
                     let part = |name: &str| caps.name(name).map_or("", |m| m.as_str());
                     format!(
-                        "{}{}{}{}{}{}[MCP-MOAT-REDACTED-SECRET]{}",
+                        "{}{}{}{}{}{}{}[MCP-MOAT-REDACTED-SECRET]{}",
+                        part("esc"),
                         key.as_str(),
                         part("kq"),
                         part("ws1"),
@@ -240,6 +262,14 @@ impl DlpEngine {
                         caps.get(0).map_or("", |m| m.as_str()).to_string()
                     }
                 } else if let Some(val) = caps.name("val") {
+                    // `{password}` in a format string or `${DB_PASS}` in a shell script
+                    let is_code = match caps.name("env") {
+                        Some(name) => is_code_expression(name.as_str(), val.as_str()),
+                        None => is_placeholder(val.as_str()),
+                    };
+                    if is_code {
+                        return caps[0].to_string();
+                    }
                     // Context-gated patterns (e.g. Mistral) only replace the value span.
                     redaction_count += 1;
                     let whole = caps.get(0).unwrap();
@@ -401,6 +431,81 @@ impl DlpEngine {
     }
 }
 
+/// `{user}`, `${DB_PASS}`, `#{pw}`, `<password>` or `$DB_PASS` in a connection string.
+fn is_placeholder(value: &str) -> bool {
+    let inner = value
+        .trim_start_matches(['$', '#'])
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .or_else(|| {
+            value
+                .strip_prefix('<')
+                .and_then(|rest| rest.strip_suffix('>'))
+        })
+        .or_else(|| value.strip_prefix('$'));
+    inner.is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| is_name_byte(b) || matches!(b, b'.' | b'-'))
+    })
+}
+
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+/// An unquoted value that is code and not a secret: the name itself (`password=password`), a type
+/// (`Optional[str]`, `SecretStr`), a shell expansion (`${X}`), a call (`getpass(prompt)`), a lookup
+/// (`os.environ["X"]`, which ends at the quote) or an attribute such as `settings.API_KEY`. In
+/// doubt it is a secret.
+fn is_code_expression(key: &str, value: &str) -> bool {
+    let value = value.trim_end_matches([',', ';']);
+    let word = value.trim_end_matches(')');
+    if word.eq_ignore_ascii_case(key)
+        || ["SecretStr", "undefined", "Optional", "Required"].contains(&word)
+        || value.starts_with("${")
+        || value.starts_with("$(")
+    {
+        return true;
+    }
+    let end = value
+        .bytes()
+        .position(|b| !(is_name_byte(b) || b == b'.'))
+        .unwrap_or(value.len());
+    let (name, rest) = value.split_at(end);
+    if name.is_empty() {
+        return false;
+    }
+    if rest.bytes().all(|b| b == b')') {
+        // `settings.API_KEY`, `self.password`
+        let lower = name.to_ascii_lowercase();
+        return [
+            "process.env.",
+            "import.meta.env.",
+            "os.environ.",
+            "settings.",
+            "config.",
+            "self.",
+            "this.",
+        ]
+        .iter()
+        .filter_map(|object| lower.strip_prefix(object))
+        .any(|attribute| {
+            ["pass", "pwd", "secret", "token", "key", "credential"]
+                .iter()
+                .any(|word| attribute.contains(word))
+        });
+    }
+    // `name[` or `name(` directly before a quote, or brackets with only names in them.
+    let inner = &rest[1..];
+    matches!(rest.as_bytes()[0], b'[' | b'(')
+        && inner
+            .bytes()
+            .all(|b| is_name_byte(b) || matches!(b, b'.' | b',' | b'[' | b']' | b'(' | b')'))
+        && (inner.is_empty() || inner.ends_with([']', ')']))
+}
+
 impl Default for DlpEngine {
     fn default() -> Self {
         Self::new()
@@ -410,6 +515,62 @@ impl Default for DlpEngine {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn secrets_cut_off_or_behind_an_escape_are_masked() {
+        let dlp = DlpEngine::new();
+        let body = "MIIEowIBAAKCAQEAqIjP5x1cbnKW\nv+Bi+tWVW5lpEGc3jYrTb017bXUm\n";
+        let begin = "-----BEGIN RSA PRIVATE KEY-----\n";
+        let end = "-----END RSA PRIVATE KEY-----";
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        for (text, secret) in [
+            (format!("{begin}{body}"), "MIIE"),
+            (format!("{body}{end}"), "v+Bi"),
+            (format!(r"x\n{token}"), "ghp_"),
+            (r"x\nDB_PASSWORD=hunter2hunter2".to_string(), "hunter2"),
+            ("postgres://app:S3cretPw99@db/x".to_string(), "S3cretPw99"),
+            ("SMTP_PASS=S3cretPw99".to_string(), "S3cretPw99"),
+            ("DB_PASSWORD=hunter(2secretXYZ99".to_string(), "hunter"),
+            ("DB_PASSWORD=Tr[ub4dor&3xyz".to_string(), "ub4dor"),
+            ("API_KEY=self.S3cr3tValue99".to_string(), "S3cr3t"),
+            ("DB_PASSWORD=$ecretPasswordX".to_string(), "ecret"),
+            ("DB_PASSWORD={Sup3rSecret}".to_string(), "Sup3r"),
+            ("DB_PASSWORD=<Sup3rSecret>".to_string(), "Sup3r"),
+            ("DB_PASSWORD=hunter(two)secret".to_string(), "hunter"),
+            ("DB_PASSWORD=config.hunterhunter".to_string(), "hunter"),
+        ] {
+            let (masked, count) = dlp.sanitize_text(&text);
+            assert!(count > 0 && !masked.contains(secret), "{text} -> {masked}");
+        }
+    }
+
+    #[test]
+    fn code_that_only_names_a_secret_is_kept() {
+        let dlp = DlpEngine::new();
+        for text in [
+            "password: Optional[str] = None",
+            "api_key = os.environ[KEY]",
+            "password = getpass(prompt)",
+            "const token = 1; api_key: process.env.API_KEY",
+            "https://example.org:8080/a@b",
+            "f\"postgres://{user}:{password}@{host}/db\"",
+            "DATABASE_URL=postgres://app:${DB_PASS}@db/x",
+            "render_pass: VulkanRenderPass",
+            "connect(user=user, password=password, x=1)",
+            "Client(api_key=api_key)",
+            "api_key = settings.OPENAI_KEY",
+            "password: SecretStr",
+            "MAX_PASS=calculate_passes()",
+            "NUM_PASS=self.passes",
+            "OLD_PWD=$(pwd)/x",
+            "DB_PASS=\"${1:?need password}\"",
+            "x://u:#{pw}@h",
+            "password = data[\"password\"]",
+            "if k.startswith(\"-----BEGIN PRIVATE KEY-----\"):\n    ok()\n\ndef other():\n    return 1\n",
+        ] {
+            assert_eq!(dlp.sanitize_text(text), (text.to_string(), 0));
+        }
+    }
 
     #[test]
     fn progress_tokens_are_correlation_ids_not_secrets() {

@@ -45,6 +45,7 @@ fn schema_names_exactly_the_config_keys() {
     let schema = schema();
     let config = PolicyConfig {
         protected_files: vec![PathBuf::from("x")],
+        blocked_files: vec!["x".to_string()],
         ..PolicyConfig::default()
     };
     assert_eq!(

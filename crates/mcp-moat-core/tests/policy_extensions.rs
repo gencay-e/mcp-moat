@@ -1021,3 +1021,506 @@ fn builtin_presets_do_not_loosen_the_configuration() {
         assert!(config.require_approval_on_write, "{preset}");
     }
 }
+
+/// A folder below the temp directory that is removed at the end of the test.
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("mcp-moat-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        // Resolves Windows short names such as RUNNER~1, which the path rules reject.
+        let resolved = path.canonicalize().unwrap();
+        let text = resolved.to_str().unwrap();
+        Self(text.strip_prefix(r"\\?\").unwrap_or(text).into())
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn agent_and_client_settings_need_approval_to_write() {
+    let dir = ScratchDir::new("agent-settings");
+    let engine = PolicyEngine::new(PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        ..PolicyConfig::default()
+    })
+    .unwrap();
+    let decide = |tool: &str, file: &str| {
+        engine.evaluate_tool_call(&ToolCallParams {
+            name: tool.to_string(),
+            arguments: Some(serde_json::json!({ "path": dir.path().join(file), "content": "x" })),
+        })
+    };
+    for file in [
+        ".mcp.json",
+        "sub/.MCP.json",
+        ".claude/settings.json",
+        ".cursor/mcp.json",
+        ".husky/pre-commit",
+        ".envrc",
+        ".opencode/plugin/x.js",
+        ".devcontainer/devcontainer.json",
+    ] {
+        assert!(
+            matches!(decide("write_file", file), Decision::AskOperator { .. }),
+            "{file}"
+        );
+    }
+    assert_eq!(decide("write_file", "claude.md"), Decision::Allow);
+    assert_eq!(decide("write_file", "src/mcp.rs"), Decision::Allow);
+}
+
+#[test]
+fn evident_paths_are_checked_under_any_argument_name_of_own_tools() {
+    let dir = ScratchDir::new("evident-paths");
+    std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let mut config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        custom_always_allow_tools: vec!["open_document".to_string()],
+        ..PolicyConfig::default()
+    };
+    let decide = |config: &PolicyConfig, args: serde_json::Value| {
+        PolicyEngine::new(config.clone())
+            .unwrap()
+            .evaluate_tool_call(&ToolCallParams {
+                name: "open_document".to_string(),
+                arguments: Some(args),
+            })
+    };
+    let outside = dir.path().with_file_name("outside.txt");
+    for value in [
+        outside.to_str().unwrap(),
+        "../../etc/passwd",
+        "..%2f..%2fetc/passwd",
+        "~/.ssh/id_rsa",
+        "file:///etc/passwd",
+        &format!(" {}", outside.display()),
+    ] {
+        for args in [
+            serde_json::json!({ "document": value }),
+            serde_json::json!({ "options": { "images": [value] } }),
+        ] {
+            assert!(
+                matches!(decide(&config, args.clone()), Decision::Block(_)),
+                "{args}"
+            );
+        }
+    }
+    for args in [
+        serde_json::json!({ "document": dir.path().join("a.txt") }),
+        serde_json::json!({ "document": "a.txt", "route": "/no-such-root/users" }),
+        serde_json::json!({ "text": "../see/also", "link": "https://example.org/a/../b" }),
+        serde_json::json!({ "selector": "//button", "replacement": "// TODO", "note": "File: Q3" }),
+    ] {
+        assert_eq!(decide(&config, args.clone()), Decision::Allow, "{args}");
+    }
+    // text arguments: only the absolute path of an existing file
+    let exe = std::env::current_exe().unwrap();
+    assert!(matches!(
+        decide(&config, serde_json::json!({ "data": exe })),
+        Decision::Block(_)
+    ));
+    // the same spelling under a known path argument
+    assert!(matches!(
+        decide(&config, serde_json::json!({ "path": "%2fetc%2fpasswd" })),
+        Decision::Block(_)
+    ));
+    assert!(matches!(
+        decide(&config, serde_json::json!({ "path": "C%3A%5CUsers%5Cx" })),
+        Decision::Block(_)
+    ));
+    // a command still goes to the operator, also if it names a program or file by its path
+    for args in [
+        serde_json::json!({ "command": exe, "args": ["status"] }),
+        serde_json::json!({ "command": "cat", "args": [exe, "../x"] }),
+    ] {
+        assert!(
+            matches!(decide(&config, args.clone()), Decision::AskOperator { .. }),
+            "{args}"
+        );
+    }
+    for args in [
+        serde_json::json!({ "input": [{ "document": exe }] }),
+        serde_json::json!({ "args": [[exe]] }),
+        serde_json::json!({ "params": ["x", { "document": "../x" }] }),
+    ] {
+        assert!(
+            matches!(decide(&config, args.clone()), Decision::Block(_)),
+            "{args}"
+        );
+    }
+    // `\folder\x` counts if the folder exists on the current drive.
+    #[cfg(windows)]
+    let rooted = {
+        let cwd = std::env::current_dir().unwrap();
+        let first = cwd.components().nth(2).unwrap();
+        format!("\\{}\\x", first.as_os_str().to_str().unwrap())
+    };
+    #[cfg(windows)]
+    for value in ["//server/share/x", "//?/C:/Users/x", rooted.as_str()] {
+        assert!(
+            matches!(
+                decide(&config, serde_json::json!({ "document": value })),
+                Decision::Block(_)
+            ),
+            "{value}"
+        );
+    }
+    config.ignore_path_keys = vec!["document".to_string()];
+    assert_eq!(
+        decide(&config, serde_json::json!({ "document": "../x" })),
+        Decision::Allow
+    );
+}
+
+fn decide_in(config: &PolicyConfig, tool: &str, args: serde_json::Value) -> Decision {
+    PolicyEngine::new(config.clone())
+        .unwrap()
+        .evaluate_tool_call(&ToolCallParams {
+            name: tool.to_string(),
+            arguments: Some(args),
+        })
+}
+
+#[test]
+fn git_tools_refuse_a_repository_the_agent_could_have_written() {
+    let dir = ScratchDir::new("fake-repo");
+    let mut config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        ..PolicyConfig::default()
+    };
+    config.apply_preset("git").unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir_all(real.join(".git/objects")).unwrap();
+    std::fs::write(real.join(".git/HEAD"), "x").unwrap();
+    for (name, second) in [("bare", "objects"), ("linked", "commondir")] {
+        let fake = dir.path().join(name);
+        std::fs::create_dir_all(fake.join("sub")).unwrap();
+        std::fs::create_dir_all(fake.join(second)).unwrap();
+        std::fs::write(fake.join("HEAD"), "x").unwrap();
+        for repo in [fake.clone(), fake.join("sub")] {
+            for tool in ["git_status", "git_add"] {
+                let decision = decide_in(&config, tool, serde_json::json!({ "repo_path": repo }));
+                assert!(matches!(decision, Decision::Block(_)), "{tool} {repo:?}");
+            }
+        }
+    }
+    assert_eq!(
+        decide_in(
+            &config,
+            "git_status",
+            serde_json::json!({ "repo_path": real })
+        ),
+        Decision::Allow
+    );
+}
+
+#[test]
+fn git_writes_work_when_the_repository_is_the_allowed_folder() {
+    let dir = ScratchDir::new("repo-root");
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::create_dir_all(dir.path().join(".moat")).unwrap();
+    let mut config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        protected_files: vec![dir.path().join("moat-strict.toml")],
+        audit_log: Some(dir.path().join(".moat/audit.jsonl")),
+        ..PolicyConfig::default()
+    };
+    config.apply_preset("git").unwrap();
+    for (tool, args) in [
+        ("git_add", serde_json::json!({ "files": ["src/a.rs"] })),
+        ("git_add", serde_json::json!({ "files": ["."] })),
+        ("git_commit", serde_json::json!({ "message": "x" })),
+        (
+            "git_create_branch",
+            serde_json::json!({ "branch_name": "x" }),
+        ),
+    ] {
+        let mut args = args;
+        args["repo_path"] = serde_json::json!(dir.path());
+        assert_eq!(
+            decide_in(&config, tool, args.clone()),
+            Decision::Allow,
+            "{tool} {args}"
+        );
+    }
+    let env = serde_json::json!({ "repo_path": dir.path(), "files": [".env"] });
+    assert!(matches!(
+        decide_in(&config, "git_add", env),
+        Decision::AskOperator { .. }
+    ));
+}
+
+#[test]
+fn a_folder_above_a_protected_file_cannot_be_renamed() {
+    let dir = ScratchDir::new("rename");
+    for folder in ["conf/deep", ".moat", "src"] {
+        std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+    }
+    let config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        protected_files: vec![dir.path().join("conf/deep/policy.toml")],
+        audit_log: Some(dir.path().join(".moat/audit.jsonl")),
+        ..PolicyConfig::default()
+    };
+    let rename = |from: &str| {
+        let args = serde_json::json!({
+            "source": dir.path().join(from), "destination": dir.path().join("new")
+        });
+        decide_in(&config, "move_file", args)
+    };
+    for folder in ["conf", "conf/deep", ".moat"] {
+        assert!(
+            matches!(rename(folder), Decision::AskOperator { .. }),
+            "{folder}"
+        );
+    }
+    assert_eq!(rename("src"), Decision::Allow);
+}
+
+#[test]
+fn a_git_directory_cannot_be_made_or_changed_under_another_name() {
+    let dir = ScratchDir::new("git-write");
+    let bare = dir.path().join(".bare");
+    std::fs::create_dir_all(bare.join("objects")).unwrap();
+    std::fs::write(bare.join("HEAD"), "x").unwrap();
+    std::fs::create_dir_all(dir.path().join("e")).unwrap();
+    std::fs::create_dir_all(dir.path().join("guard")).unwrap();
+    let config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        protected_files: vec![dir.path().join("guard")],
+        ..PolicyConfig::default()
+    };
+    let path = |name: &str| dir.path().join(name);
+    for (tool, args) in [
+        ("write_file", serde_json::json!({ "path": path("e/HEAD") })),
+        (
+            "write_file",
+            serde_json::json!({ "path": path("e/commondir") }),
+        ),
+        (
+            "move_file",
+            serde_json::json!({ "source": path("e/H"), "destination": path("e/HEAD") }),
+        ),
+        (
+            "edit_file",
+            serde_json::json!({ "path": path(".bare/config") }),
+        ),
+        (
+            "create_directory",
+            serde_json::json!({ "path": path(".bare/refs") }),
+        ),
+        (
+            "write_file",
+            serde_json::json!({ "path": path("guard/x.txt") }),
+        ),
+    ] {
+        let decision = decide_in(&config, tool, args.clone());
+        assert!(
+            matches!(decision, Decision::AskOperator { .. }),
+            "{tool} {args}: {decision:?}"
+        );
+    }
+    for (tool, name) in [
+        ("write_file", "e/config"),
+        ("write_file", "e/HEADER.md"),
+        ("create_directory", "e/objects"),
+        ("create_directory", "e/Head"),
+    ] {
+        let args = serde_json::json!({ "path": path(name) });
+        assert_eq!(decide_in(&config, tool, args), Decision::Allow, "{name}");
+    }
+}
+
+#[test]
+fn a_prepared_git_directory_in_a_cloned_project_stays_unusable() {
+    let dir = ScratchDir::new("prepared");
+    let path = |name: &str| dir.path().join(name);
+    std::fs::create_dir_all(path("fx/r/objects")).unwrap();
+    std::fs::write(path("fx/r/HEAD"), "x").unwrap();
+    std::fs::create_dir_all(path("src")).unwrap();
+    let mut config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        ..PolicyConfig::default()
+    };
+    config.apply_preset("git").unwrap();
+    config.always_allow_tools.push("git_init".to_string());
+    // the repository is not there yet when the call is checked
+    let missing = serde_json::json!({ "repo_path": path("z"), "files": ["t"] });
+    assert!(matches!(
+        decide_in(&config, "git_add", missing),
+        Decision::Block(_)
+    ));
+    // a deleted file is no repository, and git_init makes the folder
+    for (tool, args) in [
+        (
+            "git_add",
+            serde_json::json!({ "repo_path": dir.path(), "path": path("gone.txt") }),
+        ),
+        (
+            "git_init",
+            serde_json::json!({ "repo_path": path("new-repo") }),
+        ),
+    ] {
+        assert!(
+            !matches!(decide_in(&config, tool, args), Decision::Block(_)),
+            "{tool}"
+        );
+    }
+    for (tool, from) in [
+        ("move_file", "fx/r"),
+        ("move_file", "fx"),
+        ("move_directory", "fx"),
+    ] {
+        let args = serde_json::json!({ "source": path(from), "destination": path("z") });
+        assert!(
+            matches!(decide_in(&config, tool, args), Decision::AskOperator { .. }),
+            "{tool} {from}"
+        );
+    }
+    let args = serde_json::json!({ "source": path("src"), "destination": path("lib") });
+    assert_eq!(decide_in(&config, "move_file", args), Decision::Allow);
+
+    // a protected name such as .github does not make a git directory in it safe
+    for folder in [".github/r", ".vscode/r", ".idea"] {
+        std::fs::create_dir_all(path(folder)).unwrap();
+        std::fs::write(path(folder).join("HEAD"), "x").unwrap();
+        std::fs::write(path(folder).join("commondir"), "../../../other/.git").unwrap();
+        let show = serde_json::json!({ "repo_path": path(folder), "revision": "main" });
+        assert!(
+            matches!(decide_in(&config, "git_show", show), Decision::Block(_)),
+            "{folder}"
+        );
+    }
+    // the git directory of a submodule is inside .git
+    std::fs::create_dir_all(path(".git/modules/sub/objects")).unwrap();
+    std::fs::write(path(".git/modules/sub/HEAD"), "x").unwrap();
+    let log = serde_json::json!({ "repo_path": path(".git/modules/sub") });
+    assert_eq!(decide_in(&config, "git_log", log), Decision::Allow);
+
+    #[cfg(unix)]
+    {
+        // a symlink can lead to a git directory once its folder has moved
+        std::fs::create_dir_all(path("d")).unwrap();
+        std::os::unix::fs::symlink("../fx/r", path("d/r")).unwrap();
+        let args = serde_json::json!({ "source": path("d"), "destination": path("z") });
+        assert!(matches!(
+            decide_in(&config, "move_file", args),
+            Decision::AskOperator { .. }
+        ));
+        // also a dangling one that is moved itself
+        std::fs::create_dir_all(path("deep/er")).unwrap();
+        std::os::unix::fs::symlink("fx/r", path("deep/er/l")).unwrap();
+        let args = serde_json::json!({ "source": path("deep/er/l"), "destination": path("l") });
+        assert_ne!(decide_in(&config, "move_file", args), Decision::Allow);
+        // git accepts a HEAD that is a symlink to a missing file
+        std::fs::create_dir_all(path("c/objects")).unwrap();
+        std::os::unix::fs::symlink("refs/heads/main", path("c/HEAD")).unwrap();
+        let write = serde_json::json!({ "path": path("c/config") });
+        assert!(matches!(
+            decide_in(&config, "write_file", write),
+            Decision::AskOperator { .. }
+        ));
+        let add = serde_json::json!({ "repo_path": path("c"), "files": ["t"] });
+        assert!(matches!(
+            decide_in(&config, "git_add", add),
+            Decision::Block(_)
+        ));
+    }
+}
+
+#[test]
+fn blocked_files_cannot_be_read_written_or_renamed() {
+    let dir = ScratchDir::new("blocked");
+    let path = |name: &str| dir.path().join(name);
+    std::fs::create_dir_all(path("app/secrets")).unwrap();
+    for file in ["app/.env", "app/main.rs", "app/key.PEM", "app/secrets/a"] {
+        std::fs::write(path(file), "x").unwrap();
+    }
+    let mut config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        ..PolicyConfig::default()
+    };
+    let read = |config: &PolicyConfig, file: &str| {
+        decide_in(
+            config,
+            "read_file",
+            serde_json::json!({ "path": path(file) }),
+        )
+    };
+    assert_eq!(read(&config, "app/.env"), Decision::Allow, "off by default");
+
+    config.blocked_files = [".env", ".env.*", "*.pem", "secrets"]
+        .map(String::from)
+        .to_vec();
+    for file in [
+        "app/.env",
+        "app/.ENV",
+        "app/.env.local",
+        "app/key.PEM",
+        "app/secrets",
+        "app/secrets/a",
+        "app/secrets/new/b",
+    ] {
+        assert!(
+            matches!(read(&config, file), Decision::Block(_)),
+            "{file} should be blocked"
+        );
+    }
+    for file in ["app/main.rs", "app/.envrc", "app/my.env", "app/pem", "app"] {
+        assert_eq!(read(&config, file), Decision::Allow, "{file}");
+    }
+    let from_to =
+        |from: &str, to: &str| serde_json::json!({ "source": path(from), "destination": path(to) });
+    for (tool, args) in [
+        ("move_file", from_to("app/.env", "app/x.txt")),
+        ("move_file", from_to("app/main.rs", "app/.env")),
+        (
+            "write_file",
+            serde_json::json!({ "path": path("app/.env"), "content": "x" }),
+        ),
+        (
+            "read_multiple_files",
+            serde_json::json!({ "paths": [path("app/main.rs"), path("app/.env")] }),
+        ),
+    ] {
+        assert!(
+            matches!(decide_in(&config, tool, args), Decision::Block(_)),
+            "{tool}"
+        );
+    }
+    let uri = format!(
+        "file:///{}",
+        path("app/.env")
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    let engine = PolicyEngine::new(config.clone()).unwrap();
+    assert!(matches!(
+        engine.evaluate_resource_read(&uri),
+        Decision::Block(_)
+    ));
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(path("app/.env"), path("app/link")).unwrap();
+        std::os::unix::fs::symlink(path("app/main.rs"), path("app/.env.prod")).unwrap();
+        assert!(matches!(read(&config, "app/link"), Decision::Block(_)));
+        assert!(matches!(read(&config, "app/.env.prod"), Decision::Block(_)));
+    }
+
+    for wrong in ["", "*", "app/.env", "a\\b"] {
+        config.blocked_files = vec![wrong.to_string()];
+        assert!(PolicyEngine::new(config.clone()).is_err(), "{wrong:?}");
+    }
+}

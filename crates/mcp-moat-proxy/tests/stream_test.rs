@@ -891,7 +891,7 @@ async fn test_no_prompt_denial_reason_is_truthful() {
     assert!(text.starts_with("[MCP-MOAT: IMMUTABLE_POLICY_VIOLATION]\nAction blocked: "));
     assert!(
         text.contains(
-            "Approval required (protected file or unlisted tool), but --no-prompt is set, so the call was denied"
+            "Approval required (protected file, command, unlisted tool or require_approval_on_write), but --no-prompt is set, so the call was denied"
         ),
         "unexpected reason: {text}"
     );

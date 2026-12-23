@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.6.0 (2026-12-23)
+
+Security release. Update if you use mcp-moat with a git server or let an agent write files.
+
+### Added
+
+* `blocked_files` in `moat.toml`: names of files and folders that no call may read or change, for example `[".env", "*.pem"]`. Off by default.
+
+### Upgrade notes
+
+* Writes to the settings of MCP clients and agents now ask the operator, and are denied with `--no-prompt`.
+* `git_checkout` now needs approval and is denied with `--no-prompt`. To allow it, add it to `always_allow_tools`.
+* A tool that you allow yourself can now be blocked for a path outside the allowed folders under an argument name that moat did not check before. If such an argument is not a path, add its name to `ignore_path_keys`.
+
+### Security
+
+* A folder in `protected_files` protects everything in it.
+* Protect the settings of MCP clients and coding agents (`.mcp.json`, `.claude`, `.cursor`, `.windsurf`, `.codex`, `.gemini` and others), `.husky`, `.githooks`, `.envrc`, `.idea` and `.devcontainer` against writing. An agent could register an MCP server or a hook there that runs outside of moat.
+* Check values that are clearly a path (absolute, `..`, `~/`, `file://`) under unknown argument names for tools that are not part of a built-in preset. In arguments that usually hold text, such as `content` or `query`, only the absolute path of an existing file counts. Before, `{"document": "/etc/passwd"}` passed for a tool in `custom_always_allow_tools`.
+* Reject absolute paths with leading spaces or percent-encoding (`" /etc/passwd"`, `%2fetc%2fpasswd`). They were checked as relative names inside the jail.
+* An agent that could write files and use git could build a repository in the allowed folder whose `config` runs a command, or that reads objects of a repository outside the folder. Writes that could create or change a git directory with a name other than `.git` now need approval, and git tools do not use such a directory.
+* Check the path arguments of `prompts/get`. The prompt `git_commit_message` of the git server returned staged changes of a repository outside the allowed folders.
+* The git preset asks before `git_checkout`. A branch can contain a `moat.toml`, `.mcp.json` or `.claude` that replaces yours.
+* Renaming or moving a folder above the audit log, the `--config` file or an entry of `protected_files` needs approval. The file could be changed under the new path and moved back.
+* Mask a PEM private key of which only the beginning or end was read (`head`, `tail`), known tokens behind an escaped line break (notebooks, database output), passwords in connection strings, and assignments ending in `_PASS` or `_PWD`.
+
+### Fixed
+
+* With the git preset, `git_add`, `git_commit` and `git_create_branch` work without a prompt when the allowed folder is the repository itself.
+* Common code such as `password: Optional[str]`, `password=password` or `api_key = os.environ[...]` is no longer masked. An agent that read and wrote such a file put the placeholder into it.
+* A server line over 16 MB no longer ends the session.
+* The denial under `--no-prompt` names all possible reasons, and the prompt says that `[a]llow always` lasts for the session.
+
+### Documentation
+
+* SECURITY.md states that reading protected files is allowed, that `fetch` reaches local addresses and that SQL is not parsed. The README explains `custom_path_keys`.
+
 ## 0.5.1 (2026-12-22)
 
 ### Upgrade notes

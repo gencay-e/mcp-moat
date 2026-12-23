@@ -127,6 +127,10 @@ async fn decision_matrix_without_console() {
 
     let jail = std::env::temp_dir().join(format!("mcp-moat-matrix-jail-{}", std::process::id()));
     std::fs::create_dir_all(jail.join(".git")).unwrap();
+    // git tools refuse a repository path that does not exist
+    for file in ["a.txt", ".git/config"] {
+        std::fs::write(jail.join(file), "").unwrap();
+    }
     let jail = plain_canonical(&jail);
 
     // one proxy session per policy; the cases of a policy differ in path and command only

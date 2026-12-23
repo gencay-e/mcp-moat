@@ -103,6 +103,11 @@ pub struct PolicyConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protected_files: Vec<PathBuf>,
 
+    /// Names of files and folders that no call may use, neither to read nor to write (`.env`,
+    /// `*.pem`, `secrets`). `*` stands for any characters; case does not matter. Empty by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_files: Vec<String>,
+
     /// Masks long Base64 runs in server output as possible secrets. Off by default because it
     /// also masks image and audio data, lockfile hashes, long identifiers and public keys.
     #[serde(default)]
@@ -238,6 +243,7 @@ impl Default for PolicyConfig {
             allowed_methods: Vec::new(),
             hidden_tools: Vec::new(),
             protected_files: Vec::new(),
+            blocked_files: Vec::new(),
             dlp_base64_heuristic: false,
             presets: HashMap::new(),
         }

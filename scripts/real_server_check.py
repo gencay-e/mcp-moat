@@ -34,7 +34,7 @@ MOAT = str(Path(sys.argv[1]).resolve()) if len(sys.argv) > 1 else str(ROOT / "ta
 # Pinned server versions: a new upstream release must not change the result of this check.
 FILESYSTEM_SERVER = "@modelcontextprotocol/server-filesystem@2.3.0"
 EVERYTHING_SERVER = "@modelcontextprotocol/server-everything@2.3.0"
-GIT_SERVER_VERSION = "2026.11.11"
+GIT_SERVER_VERSION = "2026.12.18"
 MEMORY_SERVER = "@modelcontextprotocol/server-memory@2.1.1"
 SQLITE_SERVER_VERSION = "2025.4.25"
 # The archived SQLite server uses SDK 1.x decorators removed in SDK 2.x.

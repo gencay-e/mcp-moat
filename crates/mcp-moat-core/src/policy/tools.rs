@@ -165,6 +165,37 @@ pub fn is_modifying_tool(tool_name: &str, custom_tools: &[String]) -> bool {
             .any(|t| t.eq_ignore_ascii_case(tool_name))
 }
 
+/// Settings of MCP clients and coding agents, and project files that run commands on their own.
+/// Whoever can write them can register an MCP server or a hook that runs outside of moat.
+const PROTECTED_AGENT_SETTINGS: [&str; 26] = [
+    ".mcp.json",
+    "mcp.json",
+    "mcp_config.json",
+    "claude_desktop_config.json",
+    "opencode.json",
+    "opencode.jsonc",
+    ".opencode",
+    "cline_mcp_settings.json",
+    ".qwen",
+    ".copilot",
+    ".claude.json",
+    ".claude",
+    ".cursor",
+    ".windsurf",
+    ".codex",
+    ".gemini",
+    ".continue",
+    ".roo",
+    ".kiro",
+    ".zed",
+    ".idea",
+    ".devcontainer",
+    ".devcontainer.json",
+    ".husky",
+    ".githooks",
+    ".envrc",
+];
+
 pub(super) fn is_protected_system_file(path: &Path) -> bool {
     // 1. Component-based check: if any segment in the path hierarchy matches protected directories or files
     for comp in path.components() {
@@ -187,6 +218,7 @@ pub(super) fn is_protected_system_file(path: &Path) -> bool {
                 || seg_trimmed == "known_hosts"
                 || seg_trimmed == ".env"
                 || seg_trimmed.starts_with(".env.")
+                || PROTECTED_AGENT_SETTINGS.contains(&seg_trimmed)
             {
                 return true;
             }

@@ -651,12 +651,34 @@ where
                     continue;
                 }
 
-                // Resource-Call Interception & Policy Enforcement (resources/read, resources/subscribe)
-                if req.is_resource_call() {
-                    let resource_params = match req.parse_resource_call() {
+                // Resource-Call Interception & Policy Enforcement (resources/read,
+                // resources/subscribe), and prompts/get, where `uri` holds the prompt name
+                let is_prompt = req.method == "prompts/get";
+                if is_prompt || req.is_resource_call() {
+                    let prompt = is_prompt.then(|| {
+                        req.params.clone().and_then(|p| {
+                            serde_json::from_value::<mcp_moat_core::ToolCallParams>(p).ok()
+                        })
+                    });
+                    let parsed = match &prompt {
+                        Some(prompt) => {
+                            prompt
+                                .as_ref()
+                                .map(|p| mcp_moat_core::protocol::ResourceParams {
+                                    uri: p.name.clone(),
+                                })
+                        }
+                        None => req.parse_resource_call(),
+                    };
+                    let missing = if is_prompt {
+                        "Invalid params: 'name' is required for prompts/get"
+                    } else {
+                        "Invalid params: 'uri' is required for resource call"
+                    };
+                    let resource_params = match parsed {
                         Some(rp) => rp,
                         None => {
-                            warn!("Resource call missing valid params.uri");
+                            warn!("{missing}");
                             if has_audit {
                                 log_inbound(
                                     AuditDirection::Inbound,
@@ -664,9 +686,7 @@ where
                                     None,
                                     None,
                                     Some(AuditDecision::Block {
-                                        reason:
-                                            "Invalid params: 'uri' is required for resource call"
-                                                .to_string(),
+                                        reason: missing.to_string(),
                                     }),
                                     None,
                                     Some(trimmed.to_string()),
@@ -680,7 +700,7 @@ where
                                     "id": req.id,
                                     "error": {
                                         "code": -32602,
-                                        "message": "Invalid params: 'uri' is required for resource call"
+                                        "message": missing
                                     }
                                 });
                                 let mut out = client_out_for_inbound.lock().await;
@@ -691,7 +711,10 @@ where
                         }
                     };
 
-                    let decision = policy.evaluate_resource_read(&resource_params.uri);
+                    let decision = match prompt.flatten() {
+                        Some(prompt) => policy.evaluate_prompt_get(&prompt),
+                        None => policy.evaluate_resource_read(&resource_params.uri),
+                    };
                     match decision {
                         Decision::Allow => {
                             if has_audit {

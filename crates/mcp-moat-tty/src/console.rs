@@ -281,8 +281,9 @@ impl DirectConsole {
         self.write_str(separator)?;
 
         loop {
-            let choice =
-                self.prompt_user(" Allow this operation? [y]es / [n]o / [a]llow always: ")?;
+            let choice = self.prompt_user(
+                " Allow this operation? [y]es / [n]o / [a]llow always (this session): ",
+            )?;
             match choice.as_str() {
                 "y" | "yes" => return Ok(ApprovalDecision::AllowOnce),
                 "n" | "no" | "q" | "quit" => return Ok(ApprovalDecision::Deny),

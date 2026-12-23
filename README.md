@@ -9,7 +9,7 @@ A policy proxy for MCP servers, written in Rust. `moat` sits between an MCP clie
 
 <img alt="moat sits between an MCP client such as Claude Desktop, Claude Code or Cursor and an MCP server, talks stdio to both, checks paths and commands, masks secrets, asks the operator on the terminal and writes a hash-chained audit log" src="https://raw.githubusercontent.com/gencay-e/mcp-moat/main/docs/images/moat-flow.svg" width="900">
 
-`moat` filters stdio traffic and prompts the operator, but it does not sandbox the server process itself. Read [SECURITY.md](https://github.com/gencay-e/mcp-moat/blob/main/SECURITY.md) for what it does not protect against, and [CHANGELOG.md](https://github.com/gencay-e/mcp-moat/blob/main/CHANGELOG.md) for the changes in each release.
+`moat` only sees calls to the server it wraps. The built-in file and shell tools of a client such as Claude Code or Cursor do not pass through it; restrict those in the client. `moat` filters stdio traffic and prompts the operator, but it does not sandbox the server process itself. Read [SECURITY.md](https://github.com/gencay-e/mcp-moat/blob/main/SECURITY.md) for what it does not protect against, and [CHANGELOG.md](https://github.com/gencay-e/mcp-moat/blob/main/CHANGELOG.md) for the changes in each release.
 
 ## Try it
 
@@ -64,19 +64,19 @@ The output is from a run of `scripts/demo.py` and is shortened (timestamps and e
 
 ### Secret masking
 
-Output from the server (`stdout` and `stderr`) is scanned and known secret formats are replaced with `[MCP-MOAT-REDACTED-SECRET]`. Covered formats include OpenAI keys (including `sk-proj-`, `sk-svcacct-` and `sk-admin-`), Anthropic, DeepSeek, Mistral (with `mistral` context), Perplexity, Voyage AI, Cohere, Google AI Studio keys, GitHub tokens, GitLab tokens, Slack tokens, Stripe keys, npm and PyPI tokens, Hugging Face tokens, AWS access keys and temporary session keys (`ASIA...`), AWS secret access keys next to `aws` or `secret`, bearer tokens and PEM private key blocks. Unicode-escaped variants (`\u0073\u006b-...`) are decoded before matching.
+Output from the server (`stdout` and `stderr`) is scanned and known secret formats are replaced with `[MCP-MOAT-REDACTED-SECRET]`. Covered formats include OpenAI keys (including `sk-proj-`, `sk-svcacct-` and `sk-admin-`), Anthropic, DeepSeek, Mistral (with `mistral` context), Perplexity, Voyage AI, Cohere, Google AI Studio keys, GitHub tokens, GitLab tokens, Slack tokens, Stripe keys, npm and PyPI tokens, Hugging Face tokens, AWS access keys and temporary session keys (`ASIA...`), AWS secret access keys next to `aws` or `secret`, bearer tokens, passwords in connection strings (`scheme://user:password@host`), assignments such as `password=` or `SMTP_PASS=`, and PEM private keys, also if only their beginning or end was read. Unicode-escaped variants (`\u0073\u006b-...`) are decoded before matching.
 
 `dlp_base64_heuristic = true` in `moat.toml` also masks long Base64 and Base64url runs with upper case, lower case and digits. It is off by default because it also masks image and audio data, file paths, lockfile hashes, long identifiers and public keys, which breaks those responses.
 
-Not covered: secrets in other formats, Base64-encoded secrets (unless the heuristic is on), and secrets split across several messages.
+Not covered: secrets in other formats, Base64-encoded secrets (unless the heuristic is on; `read_media_file` returns any file as Base64), and secrets split across several messages.
 
 ### Operator prompts
 
-For actions that need approval, `moat` asks on the terminal device directly (`/dev/tty` on Unix, `CONIN$` on Windows), so the JSON-RPC stream on stdin and stdout is not disturbed. File changes are shown as a diff. Under `require_approval_on_write`, `[a]llow always` is scoped to the tool and the canonical target path (or complete target-path set); it does not grant tool-wide or summary-wide permission. A write without a target path cannot receive a persistent approval. Shell commands are remembered only for the exact command. With `--no-prompt`, every action that needs approval is denied.
+For actions that need approval, `moat` asks on the terminal device directly (`/dev/tty` on Unix, `CONIN$` on Windows), so the JSON-RPC stream on stdin and stdout is not disturbed. File changes are shown as a diff. Under `require_approval_on_write`, `[a]llow always` is scoped to the tool and the canonical target path (or complete target-path set); it does not grant tool-wide or summary-wide permission. A write without a target path cannot receive a persistent approval. Without `require_approval_on_write`, `[a]llow always` applies to every later call of that tool in the session. Shell commands are remembered only for the exact command. With `--no-prompt`, every action that needs approval is denied.
 
 ### Stream handling
 
-* Lines longer than 16 MB are dropped and answered with a JSON-RPC error.
+* A line longer than 16 MB from the server is dropped and reported to the client as a JSON-RPC error. A client line of that size is answered with an error and ends the session.
 * `stderr` of the child process is drained in its own task, so the child cannot block on a full pipe.
 * `ping` requests are passed on with priority.
 * On Ctrl+C the child process is terminated and `moat` exits with code 130.
@@ -236,6 +236,12 @@ always_allow_tools = [
 # presets ignore their keys for their own tools only.
 # ignore_path_keys = ["target"]
 
+# Argument names of your own tools that hold a path. moat knows common names (path, file, source,
+# *_path, *_file, ...). In a tool you allow yourself it also checks values that are clearly a path
+# (/etc/passwd, ../x, ~/x, C:\\x). It cannot recognize a plain name such as "notes.txt" under an
+# unknown argument name; list that name here.
+# custom_path_keys = ["document", "image"]
+
 compact_schemas = false
 # max_output_bytes = 16384
 hidden_tools = []
@@ -247,8 +253,15 @@ hidden_tools = []
 # Mask long Base64 runs as possible secrets. Off by default, see "Secret masking".
 # dlp_base64_heuristic = false
 
-# Extra files that always require approval. The active --config file is added automatically.
+# Extra files that always require approval to write. Always included: the active --config file,
+# .env, .git, .ssh, .vscode, .github and the settings of MCP clients and agents (.mcp.json,
+# .claude, .cursor, ...). Reading them is allowed, see SECURITY.md.
 # protected_files = ["important.txt"]
+
+# Files and folders the agent may neither read nor change, by name ("*" = any characters, case does
+# not matter). Off by default. Limits: a tool that searches a folder or shows git history can still
+# return their content, see SECURITY.md.
+# blocked_files = [".env", ".env.*", "*.pem", "*.key", "id_*", "secrets"]
 ```
 
 ### Validate a configuration (`moat check`)
@@ -341,7 +354,7 @@ Edit `claude_desktop_config.json` (Windows: `%APPDATA%\Claude\`, macOS: `~/Libra
 * `@modelcontextprotocol/server-everything`: a tool that dumps the environment (`get-env`) has its secrets masked; tools that are not on the allow list are blocked.
 * `@modelcontextprotocol/server-memory`, `mcp-server-sqlite` and `mcp-server-fetch`: real-server reads and unattended-write behavior are checked; fetch uses a local HTTP fixture and the test-only `--allow-private-ips` option.
 
-Server versions are pinned in the script: `@modelcontextprotocol/server-filesystem@2.3.0`, `@modelcontextprotocol/server-everything@2.3.0`, `@modelcontextprotocol/server-memory@2.1.1`, `mcp-server-git==2026.11.11`, `mcp-server-sqlite==2025.4.25` with MCP SDK 1.26.0, `mcp-server-fetch==2026.11.11`, `@modelcontextprotocol/server-postgres@0.6.2` with `postgres:17.6-alpine`, and `@playwright/mcp@0.0.85`. Update pins deliberately and rerun the checks; other servers and versions are not covered.
+Server versions are pinned in the script: `@modelcontextprotocol/server-filesystem@2.3.0`, `@modelcontextprotocol/server-everything@2.3.0`, `@modelcontextprotocol/server-memory@2.1.1`, `mcp-server-git==2026.12.18`, `mcp-server-sqlite==2025.4.25` with MCP SDK 1.26.0, `mcp-server-fetch==2026.11.11`, `@modelcontextprotocol/server-postgres@0.6.2` with `postgres:17.6-alpine`, and `@playwright/mcp@0.0.85`. Update pins deliberately and rerun the checks; other servers and versions are not covered.
 
 ### Good to know
 
@@ -351,7 +364,7 @@ Server versions are pinned in the script: `@modelcontextprotocol/server-filesyst
 * **Commands.** A call with a command argument is never allowed automatically. It is blocked (blocked command) or needs operator approval. A tool that is not authorized and does not modify is blocked before its command is looked at.
 * **Tools without a path.** Tools with a file-like name that take no path (`get-sum`) need `non_file_tools = ["get-sum"]`, otherwise mcp-moat blocks them because it finds no path to check. This includes calls without arguments. `list_allowed_directories` is exempt. `non_file_tools` does not allow a tool; paths that are present are still checked. The presets list their own pathless tools (see below).
 * **URLs and paths.** Only local paths and `file://` URIs are checked as paths. An `http://` or `https://` URL in a URL argument (`url`, `uri`, `href`, `*_url`) is not a path and is not jail-checked. The tool that fetches it must still be authorized (listed or enabled by a preset). An `http(s)` URL in a path argument (`path`, `file`) is rejected, and `file://` URLs and bare paths in a URL argument are jail-checked.
-* **Presets.** `filesystem`: read tools and the standard filesystem tools are allowed, `delete_file` needs approval. `git`: read tools, `git_add`, `git_commit`, `git_create_branch` and `git_checkout` are allowed; `git_push`, `git_reset` and `git_merge` need approval. `fetch`: sets `read_only`, so `http_post`, `http_put`, `http_delete` and `http_patch` are blocked; `fetch`, `http_get`, `read_url` and `web_search` are allowed. `sqlite`: `read_query`, `list_tables`, `describe_table` and `show_schema` are allowed, `write_query`, `execute_query`, `create_table` and `drop_table` need approval. `memory`: `read_graph`, `search_nodes` and `open_nodes` are allowed, the tools that create, delete or add need approval. `postgres`: `read_query`, `list_tables`, `describe_table` and `show_schema` are allowed; writes need approval. `@modelcontextprotocol/server-postgres` exposes a generic `query` tool that needs approval even for `SELECT`. `playwright`: navigation and snapshots without a filename are allowed. `browser_evaluate`, uploads, downloads, screenshots and snapshots with a filename need approval. The pinned Playwright server does not expose a download tool. The pathless tools of `sqlite`, `memory`, `fetch` and `postgres` are exempted from the path requirement by their preset, not by their name. Without the preset they are unknown tools.
+* **Presets.** `filesystem`: read tools and the standard filesystem tools are allowed, `delete_file` needs approval. `git`: read tools, `git_add`, `git_commit` and `git_create_branch` are allowed; `git_checkout`, `git_push`, `git_reset` and `git_merge` need approval. `fetch`: sets `read_only`, so `http_post`, `http_put`, `http_delete` and `http_patch` are blocked; `fetch`, `http_get`, `read_url` and `web_search` are allowed. `sqlite`: `read_query`, `list_tables`, `describe_table` and `show_schema` are allowed, `write_query`, `execute_query`, `create_table` and `drop_table` need approval. `memory`: `read_graph`, `search_nodes` and `open_nodes` are allowed, the tools that create, delete or add need approval. `postgres`: `read_query`, `list_tables`, `describe_table` and `show_schema` are allowed; writes need approval. `@modelcontextprotocol/server-postgres` exposes a generic `query` tool that needs approval even for `SELECT`. `playwright`: navigation and snapshots without a filename are allowed. `browser_evaluate`, uploads, downloads, screenshots and snapshots with a filename need approval. The pinned Playwright server does not expose a download tool. The pathless tools of `sqlite`, `memory`, `fetch` and `postgres` are exempted from the path requirement by their preset, not by their name. Without the preset they are unknown tools.
 * Argument names that look like paths but are not can be listed in `ignore_path_keys`. That is an operator decision: the keys are ignored for every tool of the policy. The presets ignore keys for their own tools only: git for `target`, `revision`, `branch_name` and similar (on `git_*` tools), memory for `from` and `to` (on the memory tools).
 * New files in directories that do not exist yet are checked through the deepest existing ancestor. Remaining segments must pass strict lexical validation.
 

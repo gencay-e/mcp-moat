@@ -74,7 +74,8 @@ pub fn diff_for_file(path: &Path, new_content: &str) -> io::Result<String> {
         Err(e) => return Err(e),
     };
     let file_name = path.file_name().and_then(|f| f.to_str()).unwrap_or("file");
-    Ok(render_colored_diff(&old_content, new_content, file_name))
+    // Without colors: the prompt shows control characters as "?".
+    Ok(render_diff(&old_content, new_content, file_name))
 }
 
 #[cfg(test)]

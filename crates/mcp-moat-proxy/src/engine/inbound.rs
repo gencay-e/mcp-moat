@@ -1,6 +1,8 @@
 //! Client to server: policy checks, approvals, DLP on requests and forwarding to the child.
 use super::*;
 
+const MAX_WAITING_APPROVALS: usize = 256;
+
 pub(super) struct Inbound<R, W> {
     pub client_in: R,
     pub policy: Arc<PolicyEngine>,
@@ -35,8 +37,7 @@ where
         audit_failed_for_inbound,
         approval_tasks_inbound,
     } = inbound;
-    let mut framed_in =
-        FramedRead::new(client_in, LinesCodec::new_with_max_length(MAX_FRAME_LIMIT));
+    let mut framed_in = FramedRead::new(client_in, LossyLines::new());
     let mut ping_window_start = std::time::Instant::now();
     let mut ping_count_in_window = 0usize;
     let audit_ok_flag = Arc::clone(&audit_failed_for_inbound);
@@ -52,6 +53,7 @@ where
                 // Some servers (Python) also end a line at a carriage return, and would read a
                 // part of this message as a message of its own that was never checked.
                 let line = line.replace('\r', " ");
+                let line = repair_surrogates(&line);
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -97,21 +99,12 @@ where
                 }
 
                 // Strict JSON-RPC Deserialization (Fail-Closed: -32600 for Invalid Request, -32700 for Parse error)
-                let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+                let req = match parse_client_message(trimmed) {
                     Ok(r) => r,
                     Err(e) => {
                         // A reply to a server request (roots/list, sampling, elicitation)
                         // has no method and is passed on.
-                        let is_response = serde_json::from_str::<serde_json::Value>(trimmed)
-                            .ok()
-                            .and_then(|v| {
-                                let o = v.as_object()?;
-                                (!o.contains_key("method")
-                                    && o.contains_key("id")
-                                    && (o.contains_key("result") || o.contains_key("error")))
-                                .then_some(())
-                            })
-                            .is_some();
+                        let is_response = is_client_response(trimmed);
                         if is_response {
                             if has_audit {
                                 log_inbound(
@@ -408,10 +401,17 @@ where
                             let is_require_approval_write =
                                 (policy.config().require_approval_on_write
                                     && policy.is_modifying_tool(&tool_name))
-                                    || (tool_name.eq_ignore_ascii_case("browser_snapshot")
+                                    || (PolicyEngine::is_browser_output_tool(&tool_name)
                                         && target_path.is_some());
                             let cached_action = format!("{tool_name}\0{action_summary}");
-                            let canonical_write_targets = if is_require_approval_write {
+                            // A tool without files ignores a path the agent adds. An approval bound
+                            // to it would allow every later call, so there is none for the session.
+                            let saves_to_file = PolicyEngine::is_browser_output_tool(&tool_name)
+                                || ["browser_take_screenshot", "browser_pdf_save"]
+                                    .contains(&tool_name.as_str());
+                            let canonical_write_targets = if is_require_approval_write
+                                && (saves_to_file || !policy.is_non_file_tool(&tool_name))
+                            {
                                 let raw_targets = policy.extract_all_path_arguments(&tool_call);
                                 raw_targets
                                     .iter()
@@ -468,11 +468,22 @@ where
                             }
 
                             // 2. Extract content parameters for diff preview (deferred to spawn_blocking)
-                            let diff_target = target_path.clone();
+                            // With a second path it is not clear which file the server writes.
+                            let mut written: Vec<_> = policy
+                                .extract_all_path_arguments(&tool_call)
+                                .iter()
+                                .filter_map(|path| policy.validate_path_secure(path).ok())
+                                .collect();
+                            written.sort();
+                            written.dedup();
+                            let diff_target = target_path.clone().filter(|_| written.len() == 1);
                             let diff_content = tool_call
                                 .arguments
                                 .as_ref()
-                                .and_then(|a| a.get("content").or_else(|| a.get("new_content")))
+                                // Other tools can ignore `content`: the diff would then show
+                                // something that does not happen.
+                                .filter(|_| tool_name.eq_ignore_ascii_case("write_file"))
+                                .and_then(|a| a.get("content"))
                                 .and_then(|c| c.as_str())
                                 .map(String::from);
 
@@ -515,6 +526,26 @@ where
                                 }
                             }));
 
+                            // Every waiting approval holds a thread. Without a limit, a flood of
+                            // calls would stop all other traffic.
+                            if approval_tasks_inbound.lock().await.len() >= MAX_WAITING_APPROVALS {
+                                approval_audit.finish("Deny");
+                                if !is_notification {
+                                    let error_resp = JsonRpcResponse::tool_error_result(
+                                        req_id,
+                                        "Too many calls are waiting for approval",
+                                    );
+                                    if let Ok(resp_json) = serde_json::to_string(&error_resp) {
+                                        let mut out = client_out_approval.lock().await;
+                                        let _ = out
+                                            .write_all(format!("{resp_json}\n").as_bytes())
+                                            .await;
+                                        let _ = out.flush().await;
+                                    }
+                                }
+                                continue;
+                            }
+
                             approval_tasks_inbound.lock().await.spawn(async move {
                                 let session_cache_for_prompt = Arc::clone(&session_cache_ref);
                                 let tool_name_for_prompt = tool_name_cloned.clone();
@@ -526,9 +557,15 @@ where
                                     let diff_preview = if let (Some(path), Some(content)) =
                                         (&diff_target, &diff_content)
                                     {
-                                        mcp_moat_tty::diff_for_file(path, content).ok()
+                                        Some(
+                                            mcp_moat_tty::diff_for_file(path, content)
+                                                .unwrap_or_else(|e| format!("[No diff: {e}]")),
+                                        )
                                     } else {
-                                        None
+                                        diff_content.as_ref().map(|_| {
+                                            "[No diff: the call names more than one path]"
+                                                .to_string()
+                                        })
                                     };
 
                                     let mut guard = console_ref.blocking_lock();
@@ -655,12 +692,19 @@ where
                 }
 
                 // Resource-Call Interception & Policy Enforcement (resources/read,
-                // resources/subscribe), and prompts/get, where `uri` holds the prompt name
+                // resources/subscribe), and prompts/get, where `uri` holds the prompt name. A server
+                // can read a folder to complete a path, so completion/complete is checked like
+                // the prompt.
                 let is_prompt = req.method == "prompts/get";
-                if is_prompt || req.is_resource_call() {
-                    let prompt = is_prompt.then(|| {
-                        req.params.clone().and_then(|p| {
-                            serde_json::from_value::<mcp_moat_core::ToolCallParams>(p).ok()
+                let completion = (req.method == "completion/complete")
+                    .then(|| completion_arguments(req.params.as_ref()?))
+                    .flatten();
+                if is_prompt || completion.is_some() || req.is_resource_call() {
+                    let prompt = completion.map(Some).or_else(|| {
+                        is_prompt.then(|| {
+                            req.params.clone().and_then(|p| {
+                                serde_json::from_value::<mcp_moat_core::ToolCallParams>(p).ok()
+                            })
                         })
                     });
                     let parsed = match &prompt {

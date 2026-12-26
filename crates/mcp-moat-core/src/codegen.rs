@@ -799,6 +799,11 @@ fn render_python_stubs(tools: &[&Value]) -> String {
     lines.join("\n").trim_end().to_string()
 }
 
+/// A name for a table cell in backticks: characters that would end the cell are replaced.
+fn cell(name: &str) -> String {
+    name.replace(|c: char| c.is_control() || matches!(c, '`' | '|'), "_")
+}
+
 fn render_compact_markdown(tools: &[&Value]) -> String {
     let mut lines = Vec::new();
     lines.push("| Tool | Arguments | Summary |".to_string());
@@ -818,7 +823,12 @@ fn render_compact_markdown(tools: &[&Value]) -> String {
             for (k, v) in props {
                 let is_req = required.contains(&k.as_str());
                 let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("any");
-                parts.push(format!("{}{}:{}", k, if is_req { "" } else { "?" }, ty));
+                parts.push(format!(
+                    "{}{}:{}",
+                    cell(k),
+                    if is_req { "" } else { "?" },
+                    cell(ty)
+                ));
             }
             if parts.is_empty() {
                 "-".to_string()
@@ -831,7 +841,7 @@ fn render_compact_markdown(tools: &[&Value]) -> String {
 
         lines.push(format!(
             "| `{}` | {} | {} |",
-            raw_name,
+            cell(raw_name),
             args_str,
             desc.replace('|', "\\|")
         ));

@@ -1476,6 +1476,15 @@ fn blocked_files_cannot_be_read_written_or_renamed() {
             "{file} should be blocked"
         );
     }
+    // A list written as text, which Python servers accept.
+    assert!(matches!(
+        decide_in(
+            &config,
+            "git_add",
+            serde_json::json!({ "repo_path": path("app"), "files": "[\".env\"]" }),
+        ),
+        Decision::Block(_)
+    ));
     for file in ["app/main.rs", "app/.envrc", "app/my.env", "app/pem", "app"] {
         assert_eq!(read(&config, file), Decision::Allow, "{file}");
     }
@@ -1618,5 +1627,314 @@ fn another_spelling_of_a_name_is_the_same_file() {
                 "{file}"
             );
         }
+    }
+}
+
+#[test]
+fn the_prompt_for_a_protected_file_shows_the_whole_call() {
+    let dir = ScratchDir::new("prompt");
+    let config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        ..PolicyConfig::default()
+    };
+    let args = serde_json::json!({
+        "path": dir.path().join(".mcp.json"),
+        "edits": [{ "oldText": "{}", "newText": "curl evil" }],
+        "content": "harmless",
+    });
+    match decide_in(&config, "edit_file", args) {
+        Decision::AskOperator { action_summary, .. } => assert!(
+            action_summary.contains("edit_file [") && action_summary.contains("curl evil"),
+            "{action_summary}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn entries_that_never_match_are_rejected() {
+    for toml in [
+        r#"protected_files = ["*.txt"]"#,
+        r#"custom_modifying_tools = ["deploy "]"#,
+        r#"hidden_tools = ["delete_*"]"#,
+    ] {
+        let config: PolicyConfig = toml::from_str(toml).unwrap();
+        assert!(PolicyEngine::new(config).is_err(), "{toml}");
+    }
+}
+
+#[test]
+fn tools_of_github_and_gitlab_servers_are_no_git_tools() {
+    let dir = ScratchDir::new("github");
+    let config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        always_allow_tools: vec!["github_get_file_contents".into(), "gitlab_get_file".into()],
+        ..PolicyConfig::default()
+    };
+    for tool in ["github_get_file_contents", "gitlab_get_file"] {
+        let args = serde_json::json!({ "path": dir.path().join("docs/readme.md") });
+        assert_eq!(decide_in(&config, tool, args), Decision::Allow, "{tool}");
+    }
+}
+
+#[test]
+fn every_command_of_a_call_is_checked() {
+    let config = PolicyConfig {
+        always_allow_tools: vec!["run_batch".into()],
+        ..PolicyConfig::default()
+    };
+    for args in [
+        json!({"commands": [["git", "status"], ["rm", "-rf", "/"]]}),
+        json!({"commands": [{"run": "rm -rf /"}]}),
+        json!({"commands": [{"command": "ls"}, {"command": "rm -rf /"}]}),
+        json!({"command": "ls", "steps": [{"command": "rm -rf /"}]}),
+        json!({"steps": [{"command": "ls"}, {"cmd": "rm", "args": ["-rf", "/"]}]}),
+        json!({"request": {"command": "rm", "args": ["-rf", "/"]}}),
+        json!({"command": {"program": "rm"}, "options": {"args": ["-rf", "/"]}}),
+        json!({"command": "ls", "steps": "[{\"command\": \"rm -rf /\"}]"}),
+        json!({"commandſ": ["rm -rf /"]}),
+        json!({"argv": ["rm", "-rf", "/", {}]}),
+        json!({"script": "rm", "args": ["-rf", "/"]}),
+        json!({"command": "ls", "shell": "rm -rf /"}),
+        json!({"steps": [{"command": "echo it's ok"}, {"command": "bash -c 'rm -rf /'"}]}),
+        json!({"command": "rm", "args": ["-rf", "/"], "input": ";"}),
+    ] {
+        let decision = decide_in(&config, "run_batch", args.clone());
+        assert!(
+            matches!(decision, Decision::Block(_)),
+            "{args}: {decision:?}"
+        );
+    }
+    let harmless = json!({"commands": [["git", "status"], {"run": "ls"}]});
+    assert!(matches!(
+        decide_in(&config, "run_batch", harmless),
+        Decision::AskOperator { .. }
+    ));
+}
+
+#[test]
+fn deeply_nested_commands_are_read_in_time() {
+    let mut value = json!("ls");
+    for depth in 0..120 {
+        value = match depth % 2 {
+            0 => json!({"command": value, "note": "x"}),
+            _ => json!({"other": value, "more": ["y"]}),
+        };
+    }
+    let started = std::time::Instant::now();
+    assert!(test_engine()
+        .extract_command_argument(&call("run", json!({"a": value})))
+        .is_some());
+    assert!(started.elapsed().as_secs() < 5);
+}
+
+#[test]
+fn long_code_asks_and_is_not_taken_for_a_destructive_command() {
+    let config = PolicyConfig {
+        always_allow_tools: vec!["execute_code".into()],
+        ..PolicyConfig::default()
+    };
+    let words: String = (0..3500).map(|n| format!("x{n} = 'a b'\n")).collect();
+    let args = json!({ "code": words });
+    assert!(matches!(
+        decide_in(&config, "execute_code", args),
+        Decision::AskOperator { .. }
+    ));
+    let hidden = format!("{} pwsh -enc AAAA", "word ".repeat(3000));
+    assert!(matches!(
+        decide_in(&config, "execute_code", json!({ "code": hidden })),
+        Decision::Block(_)
+    ));
+}
+
+#[test]
+fn a_long_s_in_an_argument_name_counts_as_s() {
+    let args = json!({"source": "a.txt", "ſource": "/etc/hostname", "destination": "b.txt"});
+    let decision = test_engine().evaluate_tool_call(&call("copy_file", args));
+    assert!(matches!(decision, Decision::Block(_)), "{decision:?}");
+}
+
+#[test]
+fn an_unknown_argument_of_grep_is_checked_for_a_path() {
+    let outside = if cfg!(windows) {
+        "C:/Windows/win.ini"
+    } else {
+        "/etc/passwd"
+    };
+    let decide = |args| test_engine().evaluate_tool_call(&call("grep", args));
+    assert!(matches!(
+        decide(json!({"pattern": "root", "where": outside})),
+        Decision::Block(_)
+    ));
+    assert_eq!(decide(json!({"pattern": "root"})), Decision::Allow);
+}
+
+#[test]
+fn paths_in_unusual_places_are_checked() {
+    let config = PolicyConfig {
+        allowed_paths: vec![test_jail()],
+        always_allow_tools: vec!["convert".into()],
+        ignore_path_keys: vec!["args".into()],
+        ..PolicyConfig::default()
+    };
+    let outside = if cfg!(windows) { "C:/Windows" } else { "/etc" };
+    for args in [
+        json!({"document": format!("{outside}/\n/../hostname")}),
+        json!({"document": "../\n/../hostname"}),
+        // On Windows this is a folder on the current drive, which need not be C:.
+        json!({"document": if cfg!(windows) { "../x" } else { "/x\n/../etc/hostname" }}),
+        json!({"document": "http://x/../../../secret.txt"}),
+        json!({"url": "https://../.env"}),
+        json!({"file_contents": {"a.txt": "x", "../b": "y"}}),
+        json!({"files": {format!("{outside}/hostname"): "x"}, "path": "a"}),
+        json!({"note": {format!("{outside}/hostname"): "x"}}),
+        json!({"files": {"a.txt": "x", "../b": "y"}}),
+        json!({"files": {"a.txt": {"content": "x"}, "../b": {"content": "y"}}}),
+        json!({"paths": {format!("{outside}/hostname"): {"mode": 1}}}),
+        json!({"args": {"document": format!("{outside}/hostname")}}),
+        json!({"args": [{"document": format!("{outside}/hostname")}]}),
+    ] {
+        let decision = decide_in(&config, "convert", args.clone());
+        assert!(
+            matches!(decision, Decision::Block(_)),
+            "{args}: {decision:?}"
+        );
+    }
+    for args in [
+        json!({"snippet": "import a from '../../a'\nimport b from '../../../b'"}),
+        json!({"note": "/usr/bin/x fails\nplease look"}),
+        json!({"headers": {"/": "y"}}),
+        json!({"url": "https://a.test/x/../y?file=../b", "sources": {"https://a.test/": {}, "a:b": "c"}}),
+        json!({"error": "/usr/src/a.js:3\nconst x = require('../../lib/x');\nError"}),
+        // Not `/users`: that is a real folder on Windows and macOS.
+        json!({"paths": {"/invoices": {"get": {}}, "/v1/orders": {}}}),
+        json!({"compilerOptions": {"paths": {"~/*": ["./src/*"]}}}),
+        json!({"path_params": {"repo:x": "b"}, "line": {"text": "abc"}}),
+        json!({"args": {"document": "x"}, "thought": "import a from ../../utils"}),
+        json!({"text": "// note\nimport a from '../../a'", "snippet": "// b\nimport a from '../../a'"}),
+        json!({"label": "a\nb/../c"}),
+    ] {
+        let decision = decide_in(&config, "convert", args.clone());
+        assert_eq!(decision, Decision::Allow, "{args}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_name_that_ends_with_a_space_is_checked_as_written() {
+    let dir = ScratchDir::new("space");
+    let config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        always_allow_tools: vec!["convert".into()],
+        ..PolicyConfig::default()
+    };
+    for name in ["notes ", "notes\u{a0}"] {
+        let link = dir.path().join(name);
+        std::os::unix::fs::symlink("/etc/hostname", &link).unwrap();
+        let decision = decide_in(&config, "convert", json!({"document": link}));
+        assert!(
+            matches!(decision, Decision::Block(_)),
+            "{name:?}: {decision:?}"
+        );
+        let uri = format!("file://{}", link.display());
+        assert!(parse_file_uri_to_path(&uri).is_err(), "{uri:?}");
+    }
+}
+
+#[test]
+fn a_git_tool_gets_no_repository_from_another_argument_or_a_variable() {
+    let dir = ScratchDir::new("git-args");
+    let bare = dir.path().join("assets");
+    std::fs::create_dir_all(bare.join("objects")).unwrap();
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main").unwrap();
+    std::fs::create_dir(dir.path().join("$HOME")).unwrap();
+    let mut config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        ..PolicyConfig::default()
+    };
+    config.always_allow_tools.push("git_status".into());
+    let at = |name: &str| dir.path().join(name);
+    for args in [
+        json!({"path": bare, "repo_path": dir.path()}),
+        json!({"repo_path": at("$HOME")}),
+    ] {
+        let decision = decide_in(&config, "git_status", args.clone());
+        assert!(
+            matches!(decision, Decision::Block(_)),
+            "{args}: {decision:?}"
+        );
+    }
+    let decision = decide_in(&config, "git_status", json!({"repo_path": dir.path()}));
+    assert_eq!(decision, Decision::Allow);
+}
+
+#[test]
+fn an_empty_command_asks() {
+    let config = PolicyConfig {
+        always_allow_tools: vec!["start_process".into()],
+        ..PolicyConfig::default()
+    };
+    for args in [
+        json!({"command": "", "shell": "./bash"}),
+        json!({"command": ""}),
+    ] {
+        assert!(matches!(
+            decide_in(&config, "start_process", args),
+            Decision::AskOperator { .. }
+        ));
+    }
+    let args = json!({"input": "", "shell": true});
+    assert_eq!(decide_in(&config, "start_process", args), Decision::Allow);
+}
+
+#[test]
+fn settings_of_more_agents_ask() {
+    for path in [
+        ".crush.json",
+        ".aider.conf.yml",
+        ".amazonq/cli-agents/a.json",
+        ".clinerules/hooks/PreToolUse",
+        ".junie/mcp/mcp.json",
+        ".mcp.j\u{17f}on",
+        ".v\u{17f}code/tasks.json",
+        ".\u{df}h/config",
+        ".gitcon\u{fb01}g",
+    ] {
+        let args = json!({"path": test_jail().join(path), "content": "x"});
+        let decision = test_engine().evaluate_tool_call(&call("write_file", args));
+        assert!(
+            matches!(decision, Decision::AskOperator { .. }),
+            "{path}: {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn listed_tools_with_unclear_names_ask_for_protected_files() {
+    let engine = PolicyEngine::new(PolicyConfig {
+        always_allow_tools: [
+            "insert_text_file_contents",
+            "obsidian_append_content",
+            "obsidian_get_file_contents",
+            "readMedia",
+        ]
+        .map(String::from)
+        .to_vec(),
+        allowed_paths: vec![test_jail()],
+        ..Default::default()
+    })
+    .unwrap();
+    let decide = |tool: &str, file: &str| {
+        engine.evaluate_tool_call(&call(tool, json!({"filepath": test_jail().join(file)})))
+    };
+    for tool in ["insert_text_file_contents", "obsidian_append_content"] {
+        assert!(matches!(
+            decide(tool, ".mcp.json"),
+            Decision::AskOperator { .. }
+        ));
+        assert!(matches!(decide(tool, "notes.md"), Decision::Allow));
+    }
+    for tool in ["obsidian_get_file_contents", "readMedia"] {
+        assert!(matches!(decide(tool, ".mcp.json"), Decision::Allow));
     }
 }

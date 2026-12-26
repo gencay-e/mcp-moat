@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -8,12 +8,13 @@ use tokio::process::Command;
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinSet;
 use tokio_stream::StreamExt;
-use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
+use tokio_util::codec::{FramedRead, LinesCodecError};
 use tracing::{debug, error, info, warn};
 
 use mcp_moat_core::audit::{AuditChain, AuditDecision, AuditDirection, AuditLevel};
 use mcp_moat_core::{
-    Decision, DlpEngine, JsonRpcRequest, JsonRpcResponse, PolicyEngine, TokenOptimizer,
+    completion_arguments, id_of_long_message, is_client_response, parse_client_message,
+    repair_surrogates, Decision, DlpEngine, JsonRpcResponse, PolicyEngine, TokenOptimizer,
 };
 use mcp_moat_tty::{ApprovalDecision, DirectConsole, SessionApprovalCache};
 
@@ -272,20 +273,24 @@ impl ProxyServer {
         let dlp_for_stdout = Arc::clone(&self.dlp);
         let policy_for_stdout = Arc::clone(&self.policy);
         let log_outbound = log_event.clone();
+        let delivery = Arc::new(outbound::Delivery::default());
         let outbound_handle = tokio::spawn(outbound::run(
             child_stdout,
             client_out_for_outbound,
             dlp_for_stdout,
             policy_for_stdout,
             log_outbound,
+            Arc::clone(&delivery),
         ));
 
         // Task 3: Autonomous Stderr-Drain-Task (prevents OS kernel pipe buffer deadlocks)
         let dlp_for_stderr = Arc::clone(&self.dlp);
+        let console_for_stderr = Arc::clone(&self.console);
         let log_stderr = log_event.clone();
         let stderr_handle = tokio::spawn(stderr::drain(
             child_stderr,
             client_err,
+            console_for_stderr,
             dlp_for_stderr,
             log_stderr,
         ));
@@ -302,9 +307,9 @@ impl ProxyServer {
                 let status = status_res?;
                 inbound_handle.abort();
                 child_stdin_handle.abort();
-                if !matches!(tokio::time::timeout(Duration::from_millis(500), &mut outbound_handle).await, Ok(Ok(()))) { outbound_handle.abort(); complete = false; }
+                complete &= outbound::finish(&mut outbound_handle, &delivery, stop_signal()).await;
                 if !matches!(tokio::time::timeout(Duration::from_millis(500), &mut stderr_handle).await, Ok(Ok(()))) { stderr_handle.abort(); complete = false; }
-                get_exit_code(status)
+                exit_code_after(get_exit_code(status), &delivery)
             }
             inbound_result = &mut inbound_handle => {
                 inbound_joined = true;
@@ -317,25 +322,34 @@ impl ProxyServer {
                     if (&mut child_stdin_handle).await.is_err() { complete = false; }
                     child.wait().await
                 };
-                let exit_code = match tokio::time::timeout(Duration::from_secs(3), graceful_shutdown).await {
-                    Ok(Ok(status)) => get_exit_code(status),
-                    Ok(Err(e)) => {
+                let exit_code = match wait_for_end(graceful_shutdown, &delivery).await {
+                    Ended(Ok(status)) => get_exit_code(status),
+                    Ended(Err(e)) => {
                         complete = false;
                         error!("Error waiting for child exit: {}", e);
                         1
                     }
-                    Err(_) => {
+                    reason => {
                         complete = false;
                         child_stdin_handle.abort();
-                        warn!("Child MCP server did not exit within 3s grace period; killing child process");
+                        let stopped = matches!(reason, Stopped(_));
+                        if stopped {
+                            warn!("Received a signal; killing child process");
+                            outbound_handle.abort();
+                        } else {
+                            warn!("Child MCP server did not exit in time; killing child process");
+                        }
                         let _ = child.kill().await;
                         let _ = child.wait().await;
-                        1
+                        match reason {
+                            Stopped(code) => code,
+                            _ => 1,
+                        }
                     }
                 };
-                if !matches!(tokio::time::timeout(Duration::from_millis(500), &mut outbound_handle).await, Ok(Ok(()))) { outbound_handle.abort(); complete = false; }
+                complete &= outbound::finish(&mut outbound_handle, &delivery, stop_signal()).await;
                 if !matches!(tokio::time::timeout(Duration::from_millis(500), &mut stderr_handle).await, Ok(Ok(()))) { stderr_handle.abort(); complete = false; }
-                exit_code
+                exit_code_after(exit_code, &delivery)
             }
             outbound_result = &mut outbound_handle => {
                 if outbound_result.is_err() { complete = false; }
@@ -406,6 +420,48 @@ impl ProxyServer {
             return Err(anyhow::anyhow!("Audit session end could not be written"));
         }
         Ok(exit_code)
+    }
+}
+
+/// Output that did not reach the client is a failure, also if the server ended without one.
+fn exit_code_after(code: i32, delivery: &outbound::Delivery) -> i32 {
+    if code == 0 && delivery.waits_for_client() {
+        warn!("The last output of the server did not reach the client");
+        return 1;
+    }
+    code
+}
+
+enum End<T> {
+    Ended(T),
+    TimedOut,
+    Stopped(i32),
+}
+use End::{Ended, Stopped, TimedOut};
+
+/// The server gets three seconds to end after the client has closed its input, or ten if the client
+/// is still taking output.
+async fn wait_for_end<T>(
+    end: impl std::future::Future<Output = T>,
+    delivery: &outbound::Delivery,
+) -> End<T> {
+    let mut end = std::pin::pin!(end);
+    let mut stop = std::pin::pin!(stop_signal());
+    let mut patience = outbound::Patience::new(delivery);
+    loop {
+        tokio::select! {
+            result = &mut end => return Ended(result),
+            code = &mut stop => return Stopped(code),
+            _ = tokio::time::sleep(outbound::Patience::TICK) => if patience.is_over(6, 20) { return TimedOut },
+        }
+    }
+}
+
+/// The exit code for the signal, as in the rest of the session.
+async fn stop_signal() -> i32 {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => 130,
+        _ = crate::wait_for_sigterm() => 143,
     }
 }
 

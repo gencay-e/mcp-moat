@@ -36,7 +36,7 @@ def typed(prefix, s):
     time.sleep(0.12)
     print(flush=True)
 
-cmd = [MOAT, "wrap", "--no-prompt", "--allow", str(P), "--audit-log", str(LOG), "--",
+cmd = [MOAT, "wrap", "--no-config", "--no-prompt", "--allow", str(P), "--audit-log", str(LOG), "--",
        "npx", "-y", "@modelcontextprotocol/server-filesystem@2.3.0", str(P)]
 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
 q = queue.Queue()

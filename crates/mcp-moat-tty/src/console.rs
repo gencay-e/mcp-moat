@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 
@@ -181,15 +181,19 @@ fn normalize_target_set(targets: &[PathBuf]) -> Option<Vec<PathBuf>> {
 pub struct DirectConsole {
     reader: Option<Box<dyn BufRead + Send>>,
     writer: Option<Box<dyn Write + Send>>,
+    /// The terminal behind `reader`; `None` for test I/O.
+    terminal: Option<File>,
 }
 
 impl DirectConsole {
     pub fn open() -> io::Result<Self> {
         #[cfg(windows)]
         {
-            let in_file = OpenOptions::new().read(true).write(false).open("CONIN$")?;
+            // Clearing the input buffer needs write access.
+            let in_file = OpenOptions::new().read(true).write(true).open("CONIN$")?;
             let out_file = OpenOptions::new().read(false).write(true).open("CONOUT$")?;
             Ok(Self {
+                terminal: Some(in_file.try_clone()?),
                 reader: Some(Box::new(BufReader::new(in_file))),
                 writer: Some(Box::new(out_file)),
             })
@@ -206,6 +210,7 @@ impl DirectConsole {
                 .write(true)
                 .open("/dev/tty")?;
             Ok(Self {
+                terminal: Some(tty_in.try_clone()?),
                 reader: Some(Box::new(BufReader::new(tty_in))),
                 writer: Some(Box::new(tty_out)),
             })
@@ -221,7 +226,40 @@ impl DirectConsole {
         Self {
             reader: Some(Box::new(reader)),
             writer: Some(Box::new(writer)),
+            terminal: None,
         }
+    }
+
+    /// Drops what was typed before the prompt is shown: a second `y` must not approve the next
+    /// action unseen.
+    fn discard_typed_ahead(&mut self) -> io::Result<()> {
+        let Some(terminal) = &self.terminal else {
+            return Ok(());
+        };
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // The system stops a background process that reads from the terminal, so the prompt
+            // would hang. Some clients start their servers in the background.
+            // SAFETY: the descriptor belongs to `terminal`, which is open.
+            if unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) != libc::getpgrp() } {
+                return Err(io::Error::other("moat runs in the background"));
+            }
+            // SAFETY: the descriptor belongs to `terminal`, which is open.
+            unsafe { libc::tcflush(terminal.as_raw_fd(), libc::TCIFLUSH) };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the handle belongs to `terminal`, which is open.
+            unsafe {
+                windows_sys::Win32::System::Console::FlushConsoleInputBuffer(
+                    terminal.as_raw_handle(),
+                )
+            };
+        }
+        self.reader = Some(Box::new(BufReader::new(terminal.try_clone()?)));
+        Ok(())
     }
 
     /// Fallback in case direct console device cannot be opened (e.g. non-interactive daemon)
@@ -239,17 +277,25 @@ impl DirectConsole {
 
     pub fn prompt_user(&mut self, prompt: &str) -> io::Result<String> {
         self.write_str(prompt)?;
-        let mut line = String::new();
+        let mut line = Vec::new();
         if let Some(r) = &mut self.reader {
-            let n = r.read_line(&mut line)?;
-            if n == 0 {
+            // In a terminal without line mode (a full-screen client), Enter sends `\r`.
+            let ends_at_return = cfg!(unix) && self.terminal.is_some();
+            for byte in io::Read::bytes(&mut *r) {
+                line.push(byte?);
+                let last = line.last();
+                if last == Some(&b'\n') || (ends_at_return && last == Some(&b'\r')) {
+                    break;
+                }
+            }
+            if line.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "TTY input closed (EOF)",
                 ));
             }
         }
-        Ok(line.trim().to_lowercase())
+        Ok(String::from_utf8_lossy(&line).trim().to_lowercase())
     }
 
     /// Asks operator for approval of a proposed action (convenience method returning boolean)
@@ -267,18 +313,33 @@ impl DirectConsole {
         diff_preview: Option<&str>,
     ) -> io::Result<ApprovalDecision> {
         let separator = "===============================================================\n";
+        // Before the first output: the system can also stop a background process that writes.
+        self.discard_typed_ahead()?;
         self.write_str("\n")?;
         self.write_str(separator)?;
         self.write_str(" [MCP-MOAT INTERCEPT] Sensitive Tool Action Requested:\n")?;
-        self.write_str(&format!(" Action: {}\n", display_safe(summary, false)))?;
+        self.write_str(&format!(
+            " Action: {}\n",
+            shorten(&collapse_blanks(&display_safe(summary, false)), 1500, 500)
+        ))?;
 
         if let Some(diff) = diff_preview {
             self.write_str("\n Diff Preview:\n")?;
-            self.write_str(&display_safe(diff, true))?;
+            self.write_str(&shorten(&display_safe(diff, true), 6000, 1500))?;
             self.write_str("\n")?;
         }
 
         self.write_str(separator)?;
+        // A long call or diff can push the first line out of view and end with text that looks
+        // like a prompt. The real action is always directly above the question.
+        if diff_preview.is_some() || summary.len() > 300 {
+            let start: String = collapse_blanks(&display_safe(summary, false))
+                .chars()
+                .take(300)
+                .collect();
+            self.write_str(&format!(" Action (repeated): {start}\n"))?;
+        }
+        self.discard_typed_ahead()?;
 
         loop {
             let choice = self.prompt_user(
@@ -298,12 +359,49 @@ impl DirectConsole {
     }
 }
 
-/// Replaces control characters (escape sequences, carriage returns, bells) so request-derived
+/// Characters that take no space or change the reading direction: they can hide or reorder text.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180d}' | '\u{180f}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// Keeps the start and the end of a long text, so that padding cannot push a part out of view.
+fn shorten(text: &str, first: usize, last: usize) -> String {
+    let count = text.chars().count();
+    if count <= first + last {
+        return text.to_string();
+    }
+    let start: String = text.chars().take(first).collect();
+    let end: String = text.chars().skip(count - last).collect();
+    format!(
+        "{start}\n ... [{} CHARACTERS NOT SHOWN, reject if you did not expect that] ...\n{end}",
+        count - first - last
+    )
+}
+
+/// Shows a run of blanks as a mark, so that padding cannot move text to a new screen line.
+fn collapse_blanks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run = 0;
+    for c in text.chars() {
+        run = if c.is_whitespace() { run + 1 } else { 0 };
+        match run {
+            0..=3 => out.push(c),
+            4 => out.push_str("[blanks]"),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Replaces control characters (escape sequences, carriage returns, bells) and invisible ones so request-derived
 /// text cannot rewrite the operator's terminal. Newlines and tabs stay when `keep_layout` is set.
-fn display_safe(text: &str, keep_layout: bool) -> String {
+pub fn display_safe(text: &str, keep_layout: bool) -> String {
     text.chars()
         .map(|c| {
-            if c.is_control() && !(keep_layout && (c == '\n' || c == '\t')) {
+            if (c.is_control() && !(keep_layout && (c == '\n' || c == '\t'))) || is_invisible(c) {
                 '?'
             } else {
                 c
@@ -316,6 +414,34 @@ fn display_safe(text: &str, keep_layout: bool) -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn the_real_action_is_directly_above_the_question() {
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl io::Write for Shared {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut console = DirectConsole::with_io(io::Cursor::new("n\n"), Shared(output.clone()));
+        let diff = format!("+x{}\n Action: create_directory docs", "\n".repeat(9000));
+        console
+            .ask_approval(
+                &format!("write_file .mcp.json{}Action: harmless", " ".repeat(3000)),
+                Some(&diff),
+            )
+            .unwrap();
+        let shown = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let before = &shown[..shown.find(" Allow this").unwrap()];
+        let last = before.trim_end().lines().last().unwrap();
+        assert!(last.starts_with(" Action (repeated): write_file .mcp.json"));
+        assert!(shown.matches('\n').count() < 8000);
+    }
 
     #[test]
     fn test_prompt_text_has_no_control_characters() {
@@ -339,6 +465,16 @@ mod tests {
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(!out.contains('\x1b') && !out.contains('\r'), "{out:?}");
         assert!(out.contains("write?[2J??fake: ok"));
+    }
+
+    #[test]
+    fn prompt_text_hides_nothing() {
+        assert_eq!(display_safe("a\u{202e}b\u{200b}c", false), "a?b?c");
+        assert_eq!(shorten("short", 1500, 500), "short");
+        let long = format!("{}curl evil", " ".repeat(20_000));
+        let shown = shorten(&long, 1500, 500);
+        assert!(shown.contains("18009 CHARACTERS NOT SHOWN") && shown.ends_with("curl evil"));
+        assert!(shown.len() < 2200);
     }
 
     #[test]

@@ -386,8 +386,12 @@ fn verify_chain(
     wanted: &[(String, u64)],
 ) -> io::Result<ChainOutcome> {
     use AuditVerificationStatus::*;
-    let lines = reader.lines().collect::<io::Result<Vec<String>>>()?;
-    let last_record_line = lines.iter().rposition(|l| !l.trim().is_empty());
+    // Half a record can end inside a character, so invalid UTF-8 is no read error.
+    let lines = reader
+        .split(b'\n')
+        .map(|line| line.map(|line| String::from_utf8_lossy(&line).into_owned()))
+        .collect::<io::Result<Vec<String>>>()?;
+    let mut interrupted = Vec::new();
     let mut sessions: SessionState = HashMap::new();
     let mut seen: SeenPositions = HashMap::new();
     let mut count = 0;
@@ -401,16 +405,16 @@ fn verify_chain(
 
         let event: AuditEvent = match serde_json::from_str(trimmed) {
             Ok(ev) => ev,
+            // Half a record: a full disk or a crash ended that session. The chain of every
+            // session is still checked, and the log never counts as valid.
+            Err(e) if e.is_eof() => {
+                interrupted.push((line_index + 1).to_string());
+                continue;
+            }
             Err(e) => {
-                let cut_off = e.is_eof() && Some(line_index) == last_record_line;
-                let (status, what) = if cut_off {
-                    (Incomplete, "Truncated last audit record")
-                } else {
-                    (Tampered, "Malformed audit record")
-                };
-                let message = format!("{what} on line {}: {}", line_index + 1, e);
+                let message = format!("Malformed audit record on line {}: {}", line_index + 1, e);
                 return done(
-                    VerificationReport::failed(status, count, None, message),
+                    VerificationReport::failed(Tampered, count, None, message),
                     sessions,
                     seen,
                 );
@@ -514,6 +518,31 @@ fn verify_chain(
         }
         let sealed = event.direction == AuditDirection::Internal && event.method == "session_end";
         sessions.insert(event.session_id, (event.sequence, event.entry_hash, sealed));
+    }
+
+    if !interrupted.is_empty() {
+        // An interrupted record explains one missing end record. Every open session is named, so
+        // that it cannot hide the deleted end of another one.
+        let mut open: Vec<String> = sessions
+            .iter()
+            .filter(|(_, (_, _, sealed))| !sealed)
+            .map(|(id, _)| id.escape_debug().to_string())
+            .collect();
+        open.sort_unstable();
+        let message = format!(
+            "Interrupted audit record on line {}; sessions without an end record: {}",
+            interrupted.join(", "),
+            if open.is_empty() {
+                "none".to_string()
+            } else {
+                open.join(", ")
+            }
+        );
+        return done(
+            VerificationReport::failed(Incomplete, count, None, message),
+            sessions,
+            seen,
+        );
     }
 
     if count == 0 {
@@ -1130,7 +1159,32 @@ mod tests {
         assert!(report
             .error_message
             .unwrap()
-            .contains("Truncated last audit record on line 3"));
+            .contains("Interrupted audit record on line 3"));
+        // half a record (also half a character) followed by another session: incomplete too
+        let mut chain = AuditChain::new("session-after-crash");
+        let e2 = chain.create_event(
+            "2026-10-24T00:00:02Z".to_string(),
+            AuditDirection::Inbound,
+            "init".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let next = serde_json::to_string(&e2).unwrap();
+        let mut log = format!("{line}\n{{\"method\":\"").into_bytes();
+        log.push(0xc3);
+        log.extend_from_slice(format!("\n{next}\n").as_bytes());
+        let report = verify_audit_log(log.as_slice()).unwrap();
+        assert_eq!(report.status, AuditVerificationStatus::Incomplete);
+        assert_eq!(report.total_records, 2);
+        assert!(!report.is_valid);
+        // but a changed record after it is still found
+        let changed = String::from_utf8_lossy(&log).replace("00:00:02Z", "00:00:03Z");
+        let report = verify_audit_log(changed.as_bytes()).unwrap();
+        assert_eq!(report.status, AuditVerificationStatus::Tampered);
         // garbage that is not a cut-off JSON object stays a tamper finding
         let report = verify_audit_log(format!("{line}\n\nnot json").as_bytes()).unwrap();
         assert_eq!(report.status, AuditVerificationStatus::Tampered);

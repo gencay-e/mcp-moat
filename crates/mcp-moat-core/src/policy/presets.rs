@@ -141,6 +141,7 @@ impl PolicyConfig {
                     "execute_query".to_string(),
                     "create_table".to_string(),
                     "drop_table".to_string(),
+                    "append_insight".to_string(),
                 ]),
                 custom_always_allow_tools: None,
                 custom_path_keys: Some(vec![
@@ -157,6 +158,7 @@ impl PolicyConfig {
                     "execute_query".to_string(),
                     "create_table".to_string(),
                     "drop_table".to_string(),
+                    "append_insight".to_string(),
                 ]),
                 ignore_path_keys: None,
                 custom_command_keys: None,
@@ -221,6 +223,12 @@ impl PolicyConfig {
                     "browser_snapshot",
                     "browser_tabs",
                     "browser_wait_for",
+                    "browser_find",
+                    "browser_console_messages",
+                    "browser_network_requests",
+                    "browser_network_request",
+                    "browser_resize",
+                    "browser_close",
                 ]
                 .into_iter()
                 .map(str::to_string)
@@ -228,6 +236,10 @@ impl PolicyConfig {
                 let writes: Vec<String> = [
                     "browser_evaluate",
                     "browser_run_code",
+                    "browser_run_code_unsafe",
+                    "browser_handle_dialog",
+                    "browser_hover",
+                    "browser_drop",
                     "browser_file_upload",
                     "browser_download",
                     "browser_take_screenshot",
@@ -246,6 +258,12 @@ impl PolicyConfig {
                     always_allow_tools: Some(reads),
                     custom_modifying_tools: Some(writes),
                     non_file_tools: Some(non_file),
+                    // References to page elements such as `e2` or `//button`, not files.
+                    ignore_path_keys: Some(
+                        ["target", "startTarget", "endTarget"]
+                            .map(str::to_string)
+                            .to_vec(),
+                    ),
                     ..PresetConfig::default()
                 })
             }

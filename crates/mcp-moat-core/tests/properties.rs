@@ -420,3 +420,103 @@ fn compaction_fixture_really_compacts() {
     assert!(compacted["properties"]["a"].get("examples").is_none());
     assert!(compacted.to_string().len() < schema.to_string().len());
 }
+
+// -------------------------------------------------------------------------------- no panics
+
+/// Pieces that the scanners look for, next to characters of one to four bytes.
+fn text_piece() -> impl Strategy<Value = String> {
+    prop_oneof![
+        prop::sample::select(vec![
+            "password",
+            "=",
+            ": ",
+            "token",
+            "_",
+            "API_KEY",
+            "\"",
+            "'",
+            "\\",
+            "\\n",
+            "://",
+            "@",
+            "[",
+            "]",
+            "(",
+            ")",
+            ".",
+            "/",
+            "~1",
+            "%",
+            "%2e",
+            "-",
+            "--",
+            " ",
+            "\n",
+            "\r",
+            "git",
+            "rm -rf",
+            "sudo",
+            "file://",
+            "-----BEGIN PRIVATE KEY-----",
+            "ü",
+            "ß",
+            "密",
+            "🔑",
+            "\u{202e}",
+            "\u{0}",
+            "a",
+            "hunter2hunter2",
+            "page_token",
+            "process.env.",
+        ])
+        .prop_map(str::to_string),
+        any::<char>().prop_map(String::from),
+    ]
+}
+
+/// Built once: compiling the patterns takes longer than the checks.
+fn checks() -> &'static (mcp_moat_core::DlpEngine, PolicyEngine) {
+    static CHECKS: OnceLock<(mcp_moat_core::DlpEngine, PolicyEngine)> = OnceLock::new();
+    CHECKS.get_or_init(|| {
+        let small = PolicyConfig {
+            max_output_bytes: Some(20),
+            ..PolicyConfig::default()
+        };
+        (
+            mcp_moat_core::DlpEngine::new(),
+            PolicyEngine::new(small).unwrap(),
+        )
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases(1000)))]
+
+    /// A file, a tool call or a server answer must never end the proxy.
+    #[test]
+    fn no_text_makes_a_check_panic(pieces in prop::collection::vec(text_piece(), 0..14)) {
+        let text = pieces.concat();
+        let (dlp, small) = checks();
+        dlp.sanitize_text(&text);
+        dlp.sanitize_line(&text);
+        dlp.sanitize_line(&json!({"result": {"content": [{"type": "text", "text": text}]}}).to_string());
+        let engine = &jail().engine;
+        let _ = parse_file_uri_to_path(&text);
+        engine.evaluate_resource_read(&text);
+        for (tool, key) in [
+            ("read_file", "path"), ("write_file", "content"), ("git_add", "files"),
+            ("execute_command", "command"), ("browser_navigate", "url"), ("read_query", "query"),
+            ("other", "x"),
+        ] {
+            engine.explain_tool_call(&ToolCallParams {
+                name: tool.to_string(),
+                arguments: Some(json!({ key: text, "path": "a.txt" })),
+            });
+        }
+        let line = json!({"result": {"content": [{"type": "text", "text": text}], "structuredContent": {"a": [text]}}});
+        TokenOptimizer::optimize_line(
+            &line.to_string(),
+            small,
+        );
+    }
+}

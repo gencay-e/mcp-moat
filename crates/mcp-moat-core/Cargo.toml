@@ -18,7 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 aho-corasick.workspace = true
 regex.workspace = true
 unicode-normalization.workspace = true

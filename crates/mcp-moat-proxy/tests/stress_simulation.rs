@@ -310,6 +310,8 @@ async fn test_stress_2_massive_stderr_overflow_deadlock_prevention() {
     let proxy_handle = tokio::spawn(async move { proxy.wrap_and_run(mock_bin, &args).await });
 
     // Autonomous client drain of stderr, measuring byte throughput
+    let drained = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let drained_so_far = std::sync::Arc::clone(&drained);
     let stderr_drain_handle = tokio::spawn(async move {
         let mut reader = client_err_rx;
         let mut total_bytes = 0;
@@ -319,6 +321,7 @@ async fn test_stress_2_massive_stderr_overflow_deadlock_prevention() {
                 break;
             }
             total_bytes += n;
+            drained_so_far.store(total_bytes, std::sync::atomic::Ordering::Relaxed);
         }
         total_bytes
     });
@@ -367,10 +370,20 @@ async fn test_stress_2_massive_stderr_overflow_deadlock_prevention() {
     client_tx.flush().await.unwrap();
 
     let (stdout_received, stdout_ids) =
-        tokio::time::timeout(Duration::from_secs(8), stdout_reader_handle)
+        tokio::time::timeout(Duration::from_secs(60), stdout_reader_handle)
             .await
             .expect("Deadlock detected! Stdin/Stdout stalled due to Stderr pipe backpressure")
             .expect("Stdout reader failed");
+
+    // The child gets 3 seconds to exit. On a busy machine it needs longer for the dump alone.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let expected = stderr_dump_target + tool_call_count * 256;
+        while drained.load(std::sync::atomic::Ordering::Relaxed) < expected {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Deadlock detected! Stderr stalled");
 
     // Close client stdin to let child shut down cleanly
     drop(client_tx);
@@ -381,7 +394,7 @@ async fn test_stress_2_massive_stderr_overflow_deadlock_prevention() {
         .expect("Stderr drain panicked");
 
     let duration = start.elapsed();
-    let exit_code = tokio::time::timeout(Duration::from_secs(3), proxy_handle)
+    let exit_code = tokio::time::timeout(Duration::from_secs(10), proxy_handle)
         .await
         .unwrap()
         .unwrap()

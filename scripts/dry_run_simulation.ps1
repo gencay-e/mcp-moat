@@ -21,7 +21,7 @@ Write-Host "====================================================================
 # Start moat in monitor mode
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $moatBin
-$psi.Arguments = "wrap --monitor --audit-log `"$auditLog`" -- `"$mockBin`""
+$psi.Arguments = "wrap --no-config --monitor --audit-log `"$auditLog`" -- `"$mockBin`""
 $psi.UseShellExecute = $false
 $psi.RedirectStandardInput = $true
 $psi.RedirectStandardOutput = $true

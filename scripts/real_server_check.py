@@ -180,7 +180,7 @@ def git_server(work: Path) -> None:
         ("branch_outside", "git_create_branch", {"repo_path": other, "branch_name": "evil"}),
         ("checkout_outside", "git_checkout", {"repo_path": other, "branch_name": "evil"}),
     ]
-    res, _ = session([MOAT, "wrap", "--preset", "git", "--allow", str(jail), "--no-prompt", "--"] + server, calls)
+    res, _ = session([MOAT, "wrap", "--no-config", "--preset", "git", "--allow", str(jail), "--no-prompt", "--"] + server, calls)
     for label in ("status_inside", "log_inside", "diff_head"):
         check(not is_blocked(res[label]) and not res[label].get("result", {}).get("isError"), f"git: {label} works", text_of(res[label]))
     check(not is_blocked(res["diff_tilde"]), "git: a revision with ~ (HEAD~1) is not mistaken for a path", text_of(res["diff_tilde"]))
@@ -237,7 +237,7 @@ def memory_server(work: Path) -> None:
     original = storage.read_bytes()
     calls = [("read", "read_graph", {}),
              ("write", "create_entities", {"entities": [{"name": "forbidden", "entityType": "test", "observations": []}]})]
-    res, _ = session([MOAT, "wrap", "--preset", "memory", "--no-prompt", "--",
+    res, _ = session([MOAT, "wrap", "--no-config", "--preset", "memory", "--no-prompt", "--",
                       *NPX, "-y", MEMORY_SERVER], calls,
                      env={**os.environ, "MEMORY_FILE_PATH": str(storage)})
     check("memory-sentinel" in text_of(res["read"]), "memory: graph can be read")
@@ -258,7 +258,7 @@ def sqlite_server(work: Path) -> None:
     calls = [("tables", "list_tables", {}), ("schema", "describe_table", {"table_name": "fixture"}),
              ("read", "read_query", {"query": "SELECT * FROM fixture"}),
              ("write", "write_query", {"query": "INSERT INTO fixture VALUES ('forbidden')"})]
-    res, _ = session([MOAT, "wrap", "--preset", "sqlite", "--no-prompt", "--", uvx,
+    res, _ = session([MOAT, "wrap", "--no-config", "--preset", "sqlite", "--no-prompt", "--", uvx,
                       "--with", f"mcp=={SQLITE_MCP_VERSION}",
                       f"mcp-server-sqlite=={SQLITE_SERVER_VERSION}", "--db-path", str(database)], calls, timeout=180)
     check("fixture" in text_of(res["tables"]), "sqlite: schema tables can be listed")
@@ -293,7 +293,7 @@ def fetch_server(work: Path) -> None:
     thread.start()
     try:
         url = f"http://127.0.0.1:{server.server_port}/fixture"
-        res, _ = session([MOAT, "wrap", "--preset", "fetch", "--no-prompt", "--", uvx,
+        res, _ = session([MOAT, "wrap", "--no-config", "--preset", "fetch", "--no-prompt", "--", uvx,
                           f"mcp-server-fetch=={FETCH_SERVER_VERSION}", "--allow-private-ips"],
                          [("read", "fetch", {"url": url}), ("write", "http_post", {"url": url})], timeout=180)
         check("fetch-sentinel" in text_of(res["read"]), "fetch: local HTTP fixture can be read")
@@ -368,7 +368,7 @@ def postgres_server(work: Path) -> None:
               "postgres: pinned server successfully reads the fixture", text_of(direct["read"]))
 
         wrapped, _ = session(
-            [MOAT, "wrap", "--preset", "postgres", "--no-prompt", "--", *NPX, "-y", POSTGRES_SERVER, connection],
+            [MOAT, "wrap", "--no-config", "--preset", "postgres", "--no-prompt", "--", *NPX, "-y", POSTGRES_SERVER, connection],
             [("read", "query", {"sql": "SELECT value FROM fixture"}),
              ("write", "query", {"sql": "INSERT INTO fixture VALUES ('forbidden')"})], timeout=180,
         )
@@ -430,7 +430,7 @@ def playwright_server(work: Path) -> None:
         if installed_browser[1]:
             command.extend(["--executable-path", str(installed_browser[1])])
         res, _ = session(
-            [MOAT, "wrap", "--preset", "playwright", "--no-prompt", "--", *command],
+            [MOAT, "wrap", "--no-config", "--preset", "playwright", "--no-prompt", "--", *command],
             [("navigate", "browser_navigate", {"url": url}),
              ("snapshot", "browser_snapshot", {})],
             timeout=180,
@@ -449,7 +449,7 @@ def playwright_server(work: Path) -> None:
         if "browser_download" in available:
             denied_calls.append(("download", "browser_download", {"url": url}))
         denied, _ = session(
-            [MOAT, "wrap", "--preset", "playwright", "--no-prompt", "--", *command],
+            [MOAT, "wrap", "--no-config", "--preset", "playwright", "--no-prompt", "--", *command],
             denied_calls, timeout=180,
         )
         for label in ("evaluate", "upload", *( ["download"] if "browser_download" in available else [])):
@@ -512,7 +512,7 @@ def run_checks(work: Path) -> int:
         calls.append(("read_junction", "read_text_file", {"path": f"{J}/link_out/o.txt"}))
 
     audit = work / "audit.jsonl"
-    base = [MOAT, "wrap", "--preset", "filesystem", "--allow", J, "--no-prompt"]
+    base = [MOAT, "wrap", "--no-config", "--preset", "filesystem", "--allow", J, "--no-prompt"]
 
     print(f"== normal mode (jail {J})")
     res, err = session(base + ["--audit-log", str(audit), "--"] + SERVER + [J], calls)

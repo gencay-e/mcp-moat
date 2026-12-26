@@ -93,7 +93,7 @@ def run():
     si.StartupInfo.hStdOutput=H(msvcrt.get_osfhandle(row))
     si.StartupInfo.hStdError=H(msvcrt.get_osfhandle(row))
     pi=PROCESS_INFORMATION()
-    cmd=[moat,"wrap","--allow",os.environ.get("MOAT_TEST_TEMP",os.getcwd()),"--require-approval","--",sys.executable,os.path.abspath(__file__),"--fixture"]
+    cmd=[moat,"wrap","--no-config","--allow",os.environ.get("MOAT_TEST_TEMP",os.getcwd()),"--require-approval","--",sys.executable,os.path.abspath(__file__),"--fixture"]
     line=c.create_unicode_buffer(subprocess.list2cmdline(cmd))
     if not K.CreateProcessW(moat,line,None,None,True,0x00080000,None,None,c.byref(si.StartupInfo),c.byref(pi)): raise c.WinError(c.get_last_error())
     K.DeleteProcThreadAttributeList(buf); K.CloseHandle(pi.hThread); os.close(ri); os.close(row)

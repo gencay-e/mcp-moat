@@ -394,7 +394,7 @@ def main() -> int:
         policy.write_text("always_allow_tools = " + json.dumps(allowed) + "\n", encoding="utf-8")
 
         direct = run_suite("direct", server_cmd, runner, out)
-        monitor = run_suite("monitor", [moat, "wrap", "--monitor", "--", *server_cmd], runner, out)
+        monitor = run_suite("monitor", [moat, "wrap", "--no-config", "--monitor", "--", *server_cmd], runner, out)
         audit = out / "policy-audit.jsonl"
         guarded = run_suite("policy", [moat, "wrap", "--no-prompt", "-c", str(policy),
                                        "--audit-log", str(audit), "--", *server_cmd], runner, out)

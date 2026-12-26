@@ -33,8 +33,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="moat-codegen-oracle-") as tmp:
         tmp = Path(tmp)
         py, ts = tmp / "stubs.py", tmp / "stubs.ts"
-        run([moat, "codegen", "--from-json", CASES, "--format", "python", "--output", py])
-        run([moat, "codegen", "--from-json", CASES, "--format", "ts", "--output", ts])
+        run([moat, "codegen", "--no-config", "--from-json", CASES, "--format", "python", "--output", py])
+        run([moat, "codegen", "--no-config", "--from-json", CASES, "--format", "ts", "--output", ts])
         ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
         print("ast.parse: ok")
         run(mypy + ["--strict", "--no-incremental", "--cache-dir", str(tmp / ".mypy"), py])

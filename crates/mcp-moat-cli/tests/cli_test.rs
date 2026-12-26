@@ -1053,11 +1053,14 @@ async fn test_cli_audit_query_strict() {
     );
     std::fs::write(
         &audit_log_violation,
-        format!(
-            "{}\n{}\n",
-            serde_json::to_string(&e_allow).unwrap(),
-            serde_json::to_string(&e_block).unwrap()
-        ),
+        // half a record that ends inside a character must not hide the ones after it
+        [
+            serde_json::to_string(&e_allow).unwrap().as_bytes(),
+            b"\n{\"method\":\"\xc3\n",
+            serde_json::to_string(&e_block).unwrap().as_bytes(),
+            b"\n",
+        ]
+        .concat(),
     )
     .unwrap();
 
@@ -1095,6 +1098,7 @@ async fn test_cli_audit_query_strict() {
         Some(1),
         "Violation log query with --strict must return exit code 1"
     );
+    assert!(String::from_utf8_lossy(&viol_output.stdout).contains("rm_rf"));
 
     let _ = std::fs::remove_file(&audit_log_clean);
     let _ = std::fs::remove_file(&audit_log_violation);
@@ -2742,4 +2746,115 @@ protected_files = ["jail/protected.txt"]
     assert!(text.contains("Decision: BLOCK"), "{text}");
     assert!(text.contains("Rule:     path_jail"), "{text}");
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A cloned project must not switch moat off with its own `moat.toml`.
+#[tokio::test]
+async fn wrap_does_not_use_a_config_from_the_current_directory() {
+    let dir = temp_path("moat-implicit-config");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("moat.toml"), "monitor_mode = true\n").unwrap();
+    let run = |options: &'static [&'static str]| {
+        Command::new(get_moat_bin())
+            .args(options)
+            .args(["--", "moat-no-such-command"])
+            .current_dir(&dir)
+            .output()
+    };
+    for command in ["wrap", "codegen"] {
+        let options: &'static [&'static str] = if command == "wrap" {
+            &["wrap"]
+        } else {
+            &["codegen"]
+        };
+        let output = run(options).await.unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("--no-config"),
+            "{stderr}"
+        );
+    }
+    let stderr =
+        |output: std::process::Output| String::from_utf8_lossy(&output.stderr).into_owned();
+    let explicit = stderr(run(&["wrap", "--config", "moat.toml"]).await.unwrap());
+    assert!(
+        explicit.contains("Policy file: moat.toml") && explicit.contains("NOT blocked"),
+        "{explicit}"
+    );
+    let ignored = stderr(run(&["wrap", "--no-config"]).await.unwrap());
+    assert!(
+        !ignored.contains("moat.toml") && !ignored.contains("NOT blocked"),
+        "{ignored}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_closed_pipe_ends_the_output_without_a_panic() {
+    for args in [&["check"][..], &["completion", "bash"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_moat"))
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(141), "{args:?}: {stderr}");
+        assert!(stderr.is_empty(), "{args:?}: {stderr}");
+    }
+}
+
+/// A client that is busy when the server ends still gets the whole last answer.
+#[cfg(unix)]
+#[test]
+fn a_slow_client_gets_the_whole_last_answer() {
+    use std::io::{Read, Write};
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_moat"))
+        .args(["wrap", "--no-config", "--no-prompt", "--", "sh", "-c"])
+        .arg("read line; head -c 1000000 /dev/zero | tr '\\0' x; echo; read line; exit 0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let ping = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+    stdin.write_all(ping).unwrap();
+    stdin.write_all(ping).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut answer = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut answer)
+        .unwrap();
+    assert_eq!(answer.len(), 1_000_001);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+/// A launcher ends, and its child keeps the pipe open and keeps writing: moat still ends.
+#[cfg(unix)]
+#[test]
+fn a_noisy_grandchild_does_not_keep_moat_alive() {
+    let script = "(for i in $(seq 100); do echo '{}'; sleep 0.1; done) & exit 0";
+    let started = std::time::Instant::now();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_moat"))
+        .args([
+            "wrap",
+            "--no-config",
+            "--no-prompt",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(started.elapsed() < Duration::from_secs(8));
 }

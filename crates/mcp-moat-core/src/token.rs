@@ -1,6 +1,6 @@
 use crate::policy::PolicyEngine;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// Statistics returned by a single pass of the TokenOptimizer on an outbound JSON-RPC line.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,8 +235,12 @@ impl TokenOptimizer {
             for key in ["content", "contents"] {
                 if let Some(Value::Array(items)) = result_obj.get_mut(key) {
                     for item in items.iter_mut() {
+                        // The text, or the one of an embedded resource.
+                        let pointer = ["/text", "/resource/text"]
+                            .into_iter()
+                            .find(|pointer| item.pointer(pointer).is_some_and(Value::is_string));
                         if let Some(Value::String(text)) =
-                            item.as_object_mut().and_then(|o| o.get_mut("text"))
+                            pointer.and_then(|pointer| item.pointer_mut(pointer))
                         {
                             if text.len() > limit {
                                 let safe_prefix = truncate_utf8_safe(text, limit).to_string();
@@ -250,6 +254,24 @@ impl TokenOptimizer {
                         }
                     }
                 }
+            }
+        }
+
+        // The same text again as structured data.
+        if let (Some(limit), Some(structured)) = (max_out, result_obj.get_mut("structuredContent"))
+        {
+            if structured.to_string().len() > limit {
+                let mut budget = limit;
+                fit_budget(structured, &mut budget);
+                if stats.outputs_truncated == 0 {
+                    if let Some(content) =
+                        result_obj.get_mut("content").and_then(Value::as_array_mut)
+                    {
+                        content.push(json!({"type": "text",
+                            "text": "[MCP-MOAT TOKEN GUARD: structuredContent truncated]"}));
+                    }
+                }
+                stats.outputs_truncated += 1;
             }
         }
 
@@ -273,11 +295,49 @@ impl TokenOptimizer {
     }
 }
 
+/// Cuts structured data to about `budget` bytes. Lists lose their last items and long strings
+/// their end. The fields of an object and short values stay, so that the result still fits the
+/// output schema of the tool.
+fn fit_budget(value: &mut Value, budget: &mut usize) {
+    const SHORT: usize = 64;
+    match value {
+        Value::String(text) if text.len() > SHORT.max(*budget) => {
+            *text = format!(
+                "{}\n...[MCP-MOAT TOKEN GUARD: truncated]",
+                truncate_utf8_safe(text, *budget)
+            );
+            *budget = 0;
+        }
+        Value::String(text) => *budget = budget.saturating_sub(text.len()),
+        Value::Array(items) => {
+            let mut kept = 0;
+            while kept < items.len() && *budget > 0 {
+                fit_budget(&mut items[kept], budget);
+                *budget = budget.saturating_sub(2);
+                kept += 1;
+            }
+            items.truncate(kept);
+        }
+        Value::Object(map) => {
+            // An object this large is a list by name, not a set of fields.
+            let is_list = map.len() > 100;
+            map.retain(|key, value| {
+                if is_list && *budget == 0 {
+                    return false;
+                }
+                *budget = budget.saturating_sub(key.len());
+                fit_budget(value, budget);
+                true
+            });
+        }
+        _ => *budget = budget.saturating_sub(4),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::policy::PolicyConfig;
-    use serde_json::json;
 
     fn sample_bloated_tools_response() -> Value {
         json!({
@@ -330,6 +390,58 @@ mod tests {
                 ]
             }
         })
+    }
+
+    #[test]
+    fn output_budget_covers_structured_content() {
+        let policy = PolicyEngine::new(PolicyConfig {
+            max_output_bytes: Some(50),
+            ..PolicyConfig::default()
+        })
+        .unwrap();
+        let text = "x".repeat(5000);
+        let line = json!({"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": {"content": text, "lines": [text, 7]},
+        }})
+        .to_string();
+        let (out, _) = TokenOptimizer::optimize_line(&line, &policy);
+        assert!(out.len() < 700, "{}", out.len());
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert!(out["result"]["structuredContent"]["lines"].is_array());
+
+        // Many small values, and a text part that is short enough by itself.
+        let line = json!({"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": "ok"}],
+            "structuredContent": {"items": vec![json!({"n": 1, "s": "abc"}); 5000], "total": 5000},
+        }})
+        .to_string();
+        let (out, stats) = TokenOptimizer::optimize_line(&line, &policy);
+        assert!(
+            out.len() < 700 && stats.outputs_truncated == 1,
+            "{}",
+            out.len()
+        );
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["result"]["structuredContent"]["total"], json!(5000));
+        assert!(out["result"]["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("truncated"));
+    }
+
+    #[test]
+    fn output_budget_covers_embedded_resources() {
+        let policy = PolicyEngine::new(PolicyConfig {
+            max_output_bytes: Some(100),
+            ..PolicyConfig::default()
+        })
+        .unwrap();
+        let resource =
+            json!({"type": "resource", "resource": {"uri": "a:b", "text": "x".repeat(5000)}});
+        let line = json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [resource]}});
+        let (out, _) = TokenOptimizer::optimize_line(&line.to_string(), &policy);
+        assert!(out.len() < 500 && out.contains("truncated"), "{out}");
     }
 
     #[test]

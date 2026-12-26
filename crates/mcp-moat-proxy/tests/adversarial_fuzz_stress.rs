@@ -115,7 +115,7 @@ async fn test_fuzz_nonstandard_json_unicode_and_null_bytes() {
             || text.contains("Policy violation")
     );
 
-    // Case 2.2: Unpaired surrogate \ud800 -> JSON Parse Error -32700
+    // Case 2.2: Unpaired surrogate \ud800 -> replaced, so that server and policy see the same text
     let unpaired_surrogate = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"msg\":\"\\ud800\"}}}\n";
     client_tx
         .write_all(unpaired_surrogate.as_bytes())
@@ -124,11 +124,8 @@ async fn test_fuzz_nonstandard_json_unicode_and_null_bytes() {
     client_tx.flush().await.unwrap();
     let resp_line2 = framed_out.next().await.unwrap().unwrap();
     let resp2: Value = serde_json::from_str(&resp_line2).unwrap();
-    assert_eq!(
-        resp2["error"]["code"].as_i64(),
-        Some(-32700),
-        "Unpaired surrogate must be rejected with -32700 Parse error"
-    );
+    assert_eq!(resp2["id"].as_i64(), Some(11));
+    assert!(resp2.get("error").is_none(), "{resp2}");
 
     // Case 2.3: Valid surrogate pair \ud83d\ude00 (😀) -> must be allowed cleanly
     let valid_surrogate = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"message\":\"hello \\ud83d\\ude00 world\"}}}\n";

@@ -62,9 +62,15 @@ impl DlpEngine {
             Regex::new(r"(?:\b|\\[nrt])pypi-AgEIcHlwaS5vcmc[0-9a-zA-Z-_]{50,}\b").unwrap(),
             // Bearer authorization tokens
             Regex::new(r"(?i)(?:\b|\\[nrt])Bearer\s+[a-zA-Z0-9_\-\.]{25,}\b").unwrap(),
-            // Generic Password/Secret assignments in env style with named capture groups
+            // Generic Password/Secret assignments in env style with named capture groups. `keep`
+            // finds paging tokens first, without their value, so that the scan goes on there.
             Regex::new(
-                r#"(?i)(?P<esc>\b|\\[nrt])(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|passwd|password)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>['"]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<vq>['"]?)(?P<val>[^\s'"]{8,})(?P<vq2>['"]?)"#,
+                r#"(?i)(?P<esc>\b|\\[nrt])(?:(?P<keep>(?:progress|(?:(?:next|prev|previous)[_-]?)?page|next|(?:next[_-]?)?(?:continuation|sync))[_-]?token['"]?\s*[:=])|(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|passwd|password)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>['"]?\]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<vq>['"]?)(?P<val>[^\s'"]{8,})(?P<vq2>['"]?))"#,
+            ).unwrap(),
+            // The same inside a string that is escaped once more, such as code in a notebook file or
+            // in a JSON text: `password = \"...\"`
+            Regex::new(
+                r#"(?i)(?P<esc>\b|\\[nrt])(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|passwd|password)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>(?:\\*['"])?\]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<vq>\\+["'])(?P<val>[^\s'"\\]{8,})(?P<vq2>(?:\\+["'])?)"#,
             ).unwrap(),
             // `SMTP_PASS=...`, `DB_PWD=...`; upper case only, `render_pass` is ordinary code
             Regex::new(r#"(?:\b|\\[nrt])(?P<env>[A-Z0-9_]*_(?:PASS|PWD))=['"]?(?P<val>[^\s'"/][^\s'"]{5,})"#).unwrap(),
@@ -75,8 +81,9 @@ impl DlpEngine {
             // Cohere tokens without the co_ prefix: 40 alphanumerics, gated by "cohere" context
             Regex::new(r"(?i)\bcohere\b[^\n]{0,80}?(?P<val>\b[A-Za-z0-9]{40}\b)").unwrap(),
             // AWS secret access keys (40 chars), gated by "aws" or "secret" context so that the
-            // check also works without the Base64 heuristic
-            Regex::new(r"(?i)\b(?:aws|secret)[a-z0-9_.\-]{0,40}\b[^\n]{0,40}?(?P<val>\b[A-Za-z0-9/+]{40}\b)").unwrap(),
+            // check also works without the Base64 heuristic. The value stands alone after a
+            // separator: `aws` also occurs by chance inside the Base64 text of an image, and in paths.
+            Regex::new(r#"(?i)\b(?:(?P<aws>aws)|secret)[a-z0-9_.\-]{0,40}\b[^\n]{0,40}?[\s:="'`,;|(\[{<>*#“”„‘’«»：＝→](?P<val>[A-Za-z0-9/+]{40})(?:[^A-Za-z0-9/+]|\z)"#).unwrap(),
             // Base64-encoded secrets (standard alphabet), validated by character-class heuristic
             Regex::new(r"(?P<pre>^|[^A-Za-z0-9+/])(?P<b64>[A-Za-z0-9+/]{40,}={0,2})").unwrap(),
             // Base64url-encoded secrets (URL-safe alphabet), validated by character-class heuristic
@@ -125,6 +132,7 @@ impl DlpEngine {
             "passwords",
             "secret",
             "secrets",
+            "aws",
             "api_key",
             "api-key",
             "apikey",
@@ -232,12 +240,19 @@ impl DlpEngine {
 
         for pattern in &self.patterns {
             let replaced = pattern.replace_all(&sanitized, |caps: &regex::Captures| {
+                if caps.name("keep").is_some() {
+                    return caps[0].to_string();
+                }
                 if let (Some(key), Some(sep)) = (caps.name("key"), caps.name("sep")) {
                     // `password: Optional[str]` and `api_key = os.environ[...]` are code, not secrets.
+                    // Without quotes, `if password:` or a YAML key do not mean the next line, and
+                    // `os.environ["API_TOKEN"] = read_token()` is code.
+                    let next_line = sep.as_str() == ":" && caps["ws2"].contains('\n');
+                    let is_index = caps["kq"].ends_with(']');
                     if caps
                         .name("vq")
                         .is_none_or(|quote| quote.as_str().is_empty())
-                        && is_code_expression(key.as_str(), &caps["val"])
+                        && (next_line || is_index || is_code_expression(key.as_str(), &caps["val"]))
                     {
                         return caps[0].to_string();
                     }
@@ -271,7 +286,11 @@ impl DlpEngine {
                         Some(name) => is_code_expression(name.as_str(), val.as_str()),
                         None => is_placeholder(val.as_str()),
                     };
-                    if is_code {
+                    // A git commit next to `aws`, such as a pinned version, is no key.
+                    let is_commit = caps.name("aws").is_some()
+                        && val.as_str().bytes().all(|b| b.is_ascii_hexdigit())
+                        && !caps[0].to_ascii_lowercase().contains("secret");
+                    if is_code || is_commit {
                         return caps[0].to_string();
                     }
                     // Context-gated patterns (e.g. Mistral) only replace the value span.
@@ -285,6 +304,8 @@ impl DlpEngine {
                         &text[..start],
                         &text[end..]
                     )
+                } else if caps[0].contains("-") && is_slug(&caps[0]) {
+                    caps[0].to_string()
                 } else {
                     redaction_count += 1;
                     "[MCP-MOAT-REDACTED-SECRET]".to_string()
@@ -348,7 +369,6 @@ impl DlpEngine {
                             | "authorization"
                             | "credential"
                             | "credentials"
-                            | "keys"
                     ) || k_norm.ends_with("password")
                         || k_norm.ends_with("passwords")
                         || k_norm.ends_with("passwd")
@@ -367,10 +387,12 @@ impl DlpEngine {
                         || k_norm.starts_with("apikey")
                         || k_norm.starts_with("credential");
 
-                    // MCP's `progressToken` is a correlation id the client chose, not a
-                    // credential: masking it breaks progress tracking. Its value still goes
-                    // through the pattern checks below.
-                    if is_secret_key && k_norm != "progresstoken" {
+                    // The value of a correlation id still goes through the pattern checks below.
+                    let is_count = k_norm.ends_with("tokens")
+                        && v.as_str().is_some_and(|s| {
+                            s.len() <= 12 && s.bytes().all(|b| b.is_ascii_digit())
+                        });
+                    if is_secret_key && !is_correlation_id(&k_norm) && !is_count {
                         match v {
                             Value::String(s) => {
                                 if !s.is_empty() && s != "[MCP-MOAT-REDACTED-SECRET]" {
@@ -412,9 +434,11 @@ impl DlpEngine {
 
     /// Parses line as JSON-RPC AST if possible to avoid breaking JSON framing and defeat Unicode escapes
     pub fn sanitize_line(&self, line: &str) -> (String, usize) {
+        let line = &*crate::protocol::repair_surrogates(line);
         // Fast-path pre-filter: skip AST parsing if nothing could possibly match.
         if !self.keywords.is_match(line)
             && !line.contains(r"\u")
+            && !line.contains(r"\/")
             && !(self.base64_heuristic && Self::might_contain_base64_secret(line))
         {
             return (line.to_string(), 0);
@@ -433,6 +457,14 @@ impl DlpEngine {
         // Fallback for non-JSON lines (e.g. raw stderr output)
         self.sanitize_text(line)
     }
+}
+
+/// Only lower-case words with hyphens, such as the CSS class `sk-toggleable__label-arrow` or the end
+/// of a web address (`al-quran-...`). A random key has digits or capital letters.
+fn is_slug(text: &str) -> bool {
+    text.trim_start_matches('\\')
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || matches!(b, b'-' | b'_'))
 }
 
 /// `{user}`, `${DB_PASS}`, `#{pw}`, `<password>` or `$DB_PASS` in a connection string.
@@ -459,15 +491,34 @@ fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphabetic() || byte == b'_'
 }
 
+/// `progressToken` of MCP and the paging tokens of web APIs are correlation ids, not credentials.
+/// Masking them breaks progress tracking and the request for the next page. `key` is in lower case
+/// without `_` and `-`.
+fn is_correlation_id(key: &str) -> bool {
+    matches!(
+        key,
+        "progresstoken"
+            | "pagetoken"
+            | "nextpagetoken"
+            | "prevpagetoken"
+            | "previouspagetoken"
+            | "nexttoken"
+            | "continuationtoken"
+            | "nextcontinuationtoken"
+            | "synctoken"
+            | "nextsynctoken"
+    )
+}
+
 /// An unquoted value that is code and not a secret: the name itself (`password=password`), a type
 /// (`Optional[str]`, `SecretStr`), a shell expansion (`${X}`), a call (`getpass(prompt)`), a lookup
 /// (`os.environ["X"]`, which ends at the quote) or an attribute such as `settings.API_KEY`. In
 /// doubt it is a secret.
 fn is_code_expression(key: &str, value: &str) -> bool {
-    let value = value.trim_end_matches([',', ';']);
+    let value = value.trim_end_matches([',', ';', ':']);
     let word = value.trim_end_matches(')');
     if word.eq_ignore_ascii_case(key)
-        || ["SecretStr", "undefined", "Optional", "Required"].contains(&word)
+        || ["SecretStr", "undefined", "Optional", "Required", "string"].contains(&word)
         || value.starts_with("${")
         || value.starts_with("$(")
     {
@@ -484,6 +535,22 @@ fn is_code_expression(key: &str, value: &str) -> bool {
     if rest.bytes().all(|b| b == b')') {
         // `settings.API_KEY`, `self.password`
         let lower = name.to_ascii_lowercase();
+        // `req.body.password`: an attribute that is called like a secret
+        if let Some((object, attribute)) = lower.rsplit_once('.') {
+            let attribute = attribute.replace('_', "");
+            let names = [
+                "password",
+                "passwd",
+                "secret",
+                "token",
+                "apikey",
+                "secretkey",
+                "accesskey",
+            ];
+            if !object.is_empty() && names.contains(&attribute.as_str()) {
+                return true;
+            }
+        }
         return [
             "process.env.",
             "import.meta.env.",
@@ -502,7 +569,8 @@ fn is_code_expression(key: &str, value: &str) -> bool {
         });
     }
     // `name[` or `name(` directly before a quote, or brackets with only names in them.
-    let inner = &rest[1..];
+    // `rest` can start with a character of several bytes: `password=müller99`.
+    let inner = rest.get(1..).unwrap_or_default();
     matches!(rest.as_bytes()[0], b'[' | b'(')
         && inner
             .bytes()
@@ -542,9 +610,36 @@ mod tests {
             ("DB_PASSWORD=<Sup3rSecret>".to_string(), "Sup3r"),
             ("DB_PASSWORD=hunter(two)secret".to_string(), "hunter"),
             ("DB_PASSWORD=config.hunterhunter".to_string(), "hunter"),
+            ("PASSWORD=.password".to_string(), "=.password"),
+            (format!("sk-{}", "aBcDeFgH".repeat(4)), "aBcD"),
         ] {
             let (masked, count) = dlp.sanitize_text(&text);
             assert!(count > 0 && !masked.contains(secret), "{text} -> {masked}");
+        }
+    }
+
+    #[test]
+    fn half_an_emoji_does_not_stop_the_masking() {
+        let line = r#"{"text":"{\"password\": \"hunter2hunter2\"} \ud83d"}"#;
+        let (masked, count) = DlpEngine::new().sanitize_line(line);
+        assert!(count == 1 && !masked.contains("hunter2"), "{masked}");
+        assert!(serde_json::from_str::<serde_json::Value>(&masked).is_ok());
+    }
+
+    #[test]
+    fn a_password_in_escaped_quotes_is_masked() {
+        for text in [
+            r#""source": ["password = \"hunter2hunter2\"\n"]"#,
+            r#"{\"password\": \"hunter2hunter2\", \"a\": 1}"#,
+            r#"os.environ[\"DB_PASSWORD\"] = \"hunter2hunter2\"\n"#,
+            r#"os.environ["DB_PASSWORD"] = "hunter2hunter2""#,
+        ] {
+            let (masked, count) = DlpEngine::new().sanitize_text(text);
+            assert_eq!(count, 1, "{masked}");
+            assert_eq!(
+                masked,
+                text.replace("hunter2hunter2", "[MCP-MOAT-REDACTED-SECRET]")
+            );
         }
     }
 
@@ -570,10 +665,67 @@ mod tests {
             "DB_PASS=\"${1:?need password}\"",
             "x://u:#{pw}@h",
             "password = data[\"password\"]",
+            "login(email: string, password: string): Promise<void> {",
+            "const password = req.body.password;",
+            "if password:\n    connection.login(self.user, password)",
+            "github-token:\n    description: 'x'",
+            "os.environ[\"DB_PASSWORD\"] = password_from_vault",
+            "<div class=\"sk-toggleable__label-arrow\">",
+            "https://a.test/al-quran-al-kareem-complete-translation-and-commentary",
             "if k.startswith(\"-----BEGIN PRIVATE KEY-----\"):\n    ok()\n\ndef other():\n    return 1\n",
         ] {
             assert_eq!(dlp.sanitize_text(text), (text.to_string(), 0));
         }
+    }
+
+    #[test]
+    fn passwords_with_umlauts_are_masked() {
+        let dlp = DlpEngine::new();
+        for value in [
+            "müller99!",
+            "hunterü123",
+            "ünlockme99",
+            "пароль12345",
+            "密码密码密码密码",
+        ] {
+            for text in [format!("password={value}"), format!("DB_PASSWORD: {value}")] {
+                let (masked, count) = dlp.sanitize_text(&text);
+                assert!(count == 1 && !masked.contains(value), "{masked}");
+            }
+        }
+    }
+
+    #[test]
+    fn paging_tokens_and_counts_are_not_secrets() {
+        let dlp = DlpEngine::new();
+        let page = json!({"nextPageToken": "CAUQAA-long-page-token", "total_tokens": "1532", "keys": ["id", "name"]});
+        let mut value = page.clone();
+        dlp.sanitize_json_value(&mut value);
+        assert_eq!(value, page);
+        let text = r#""next_page_token": "CAUQAA-long-page-token""#;
+        assert_eq!(dlp.sanitize_text(text).0, text);
+        for (text, secret) in [
+            (
+                "https://a.test/?page_token=abcdefgh1&access_token=hunter2hunter2",
+                "hunter2hunter2",
+            ),
+            (
+                "next_token=abc12345,password=hunter2hunter2",
+                "hunter2hunter2",
+            ),
+            ("FB_PAGE_TOKEN=hunter2hunter2", "hunter2hunter2"),
+        ] {
+            assert!(!dlp.sanitize_text(text).0.contains(secret), "{text}");
+        }
+        // Many of them in one line: no recursion, no quadratic time.
+        let many = "page_token=a&".repeat(50_000);
+        assert_eq!(dlp.sanitize_text(&many).0, many);
+        // a real secret format is still masked, and so are lists of tokens
+        let mut leaked =
+            json!({"nextPageToken": format!("ghp_{}", "a1B2".repeat(9)), "tokens": ["abcd1234"]});
+        dlp.sanitize_json_value(&mut leaked);
+        assert_eq!(leaked["nextPageToken"], "[MCP-MOAT-REDACTED-SECRET]");
+        assert_eq!(leaked["tokens"][0], "[MCP-MOAT-REDACTED-SECRET]");
     }
 
     #[test]
@@ -735,6 +887,45 @@ mod tests {
         assert!(count >= 1);
         assert!(!out.contains(&sts_tok));
         assert!(out.contains("[MCP-MOAT-REDACTED-SECRET]"));
+    }
+
+    #[test]
+    fn aws_context_does_not_break_images_and_paths() {
+        let dlp = DlpEngine::new();
+        // "/aws+" and "+secret/" as they occur by chance in the Base64 text of an image
+        let run = "Zm9vYmFyMTIzNDU2Nzg5MEFCQ0RFRkdISUpLTE1O"; // 40 characters
+        for text in [
+            format!("/9j/4AAQ+aws+{run}/{run}+{run}=="),
+            format!("/9j/4AAQ/Secret/x+{run}+{run}"),
+            format!("node_modules/@aws-sdk/{run}/index.js"),
+            format!("node_modules/@aws-sdk/client-{run}.d.ts"),
+            "aws-sdk-go pinned to 3f786850e387550fdab836ed7e6dc881de23001b".to_string(),
+        ] {
+            assert_eq!(dlp.sanitize_text(&text), (text.clone(), 0));
+        }
+        // every usual way to write the key, also one with `/` or `+` at its ends
+        for key in [
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "/JalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKE+",
+        ] {
+            for text in [
+                format!("aws_secret_access_key = {key}\nregion = eu"),
+                format!("AWS_SECRET_ACCESS_KEY={key}"),
+                format!("{{\"SecretAccessKey\": \"{key}\"}}"),
+                format!("{{\\\"SecretAccessKey\\\":\\\"{key}\\\"}}"),
+                format!("aws secret: `{key}`"),
+                format!("| aws secret | {key} |"),
+                format!("<secret>{key}</secret>"),
+                format!("https://x.test/?aws_secret={key}&a=1"),
+                format!("export AWS_SECRET='{key}'"),
+                format!("aws secret **{key}**"),
+                format!("aws secret “{key}”"),
+                format!("aws key: {key}"),
+            ] {
+                let (out, count) = dlp.sanitize_text(&text);
+                assert!(count >= 1 && !out.contains(&key[4..36]), "{text}: {out}");
+            }
+        }
     }
 
     #[test]

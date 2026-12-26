@@ -10,9 +10,16 @@ use mcp_moat_core::{
 };
 use mcp_moat_proxy::ProxyServer;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+/// `println!` without a panic when the reader closes the pipe (`moat audit query | head`).
+macro_rules! println {
+    ($($arg:tt)*) => {
+        print_line(format_args!($($arg)*))
+    };
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -79,6 +86,10 @@ pub enum Commands {
         #[arg(long = "config", short = 'c')]
         config: Option<PathBuf>,
 
+        /// Ignore a moat.toml in the current directory and use the built-in defaults
+        #[arg(long = "no-config", conflicts_with = "config")]
+        no_config: bool,
+
         /// The MCP server command and arguments to execute
         #[arg(raw = true, required = true)]
         server_command: Vec<String>,
@@ -96,8 +107,10 @@ pub enum Commands {
         /// Allowed root directory, as for `wrap` (can specify multiple)
         #[arg(long = "allow", short = 'a')]
         allow: Vec<PathBuf>,
+        /// Decide as `wrap --read-only` does
         #[arg(long = "read-only")]
         read_only: bool,
+        /// Decide as `wrap --require-approval` does
         #[arg(long = "require-approval")]
         require_approval: bool,
         /// Explain as `wrap --monitor` would see it (decisions are logged, not enforced)
@@ -172,6 +185,10 @@ pub enum Commands {
         #[arg(long = "config", short = 'c')]
         config: Option<PathBuf>,
 
+        /// Ignore a moat.toml in the current directory and use the built-in defaults
+        #[arg(long = "no-config", conflicts_with = "config")]
+        no_config: bool,
+
         /// Optional MCP server command and arguments to query via stdio initialize + tools/list
         #[arg(raw = true)]
         server_command: Vec<String>,
@@ -191,6 +208,7 @@ pub enum AuditCommands {
         /// Path to audit log file (default: .moat/audit.jsonl)
         #[arg(default_value = ".moat/audit.jsonl")]
         path: PathBuf,
+        /// Fail if a session has no end record, for example after a crash or if records at the end are missing
         #[arg(long)]
         require_seal: bool,
         /// Also check the log against a checkpoint from `moat audit checkpoint` (needs
@@ -310,13 +328,14 @@ struct LoadedConfig {
 /// Config file, then preset, then CLI flags: the order `wrap` and `explain` share.
 fn policy_from_cli(
     config: Option<&Path>,
+    no_config: bool,
     preset: Option<&str>,
     allow: Vec<PathBuf>,
     read_only: bool,
     require_approval: bool,
     monitor: bool,
 ) -> Result<LoadedConfig> {
-    let mut loaded = load_policy_config(config)?;
+    let mut loaded = load_policy_config(config, no_config)?;
     if let Some(p_name) = preset {
         loaded
             .config
@@ -445,16 +464,30 @@ fn resolve_config_paths(config: &mut PolicyConfig, raw: &toml::Table, config_dir
     }
 }
 
-fn load_policy_config(config: Option<&Path>) -> Result<LoadedConfig> {
+/// `wrap` and `codegen` start a server under the policy. A `moat.toml` that just lies in the
+/// current directory can come with a cloned project and could turn the protection off, so it is
+/// neither used nor silently ignored.
+fn require_explicit_config(config: Option<&Path>, no_config: bool) -> Result<()> {
+    if config.is_none() && !no_config && Path::new("moat.toml").symlink_metadata().is_ok() {
+        anyhow::bail!(
+            "There is a moat.toml in the current directory. If it is yours, use it with \
+             `--config moat.toml`. If it came with a project, `--no-config` ignores it."
+        );
+    }
+    Ok(())
+}
+
+fn load_policy_config(config: Option<&Path>, no_config: bool) -> Result<LoadedConfig> {
     let cfg_path = config.unwrap_or_else(|| Path::new("moat.toml"));
     let config_present = config.is_some()
-        || match cfg_path.symlink_metadata() {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => {
-                return Err(e).context("Failed to inspect config file 'moat.toml'");
-            }
-        };
+        || !no_config
+            && match cfg_path.symlink_metadata() {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(e).context("Failed to inspect config file 'moat.toml'");
+                }
+            };
     let (mut policy_config, source) = if config_present {
         let content = std::fs::read_to_string(cfg_path)
             .with_context(|| format!("Failed to read config file '{}'", cfg_path.display()))?;
@@ -532,6 +565,17 @@ fn report_verification(path: &Path, report: &VerificationReport, key: Option<&[u
     std::process::exit(1);
 }
 
+fn print_line(line: std::fmt::Arguments<'_>) {
+    if let Err(error) = writeln!(std::io::stdout(), "{line}") {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("[moat] Error: Cannot write the output: {error}");
+            std::process::exit(1);
+        }
+        // Like any program ended by SIGPIPE.
+        std::process::exit(141);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Write diagnostics to stderr only to keep stdout clean for JSON-RPC
@@ -566,7 +610,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Check { config } => {
-            let loaded = load_policy_config(config.as_deref())?;
+            let loaded = load_policy_config(config.as_deref(), false)?;
             let source = loaded
                 .source
                 .as_deref()
@@ -590,13 +634,11 @@ async fn main() -> Result<()> {
                     );
                 }
                 if let Some(parent) = audit_log.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    if !parent.exists() {
-                        anyhow::bail!(
-                            "audit_log parent directory does not exist: {}",
-                            parent.display()
-                        );
-                    }
-                    if !parent.is_dir() {
+                    // `wrap` creates missing folders.
+                    let existing = parent
+                        .ancestors()
+                        .find(|folder| folder.symlink_metadata().is_ok());
+                    if existing.is_some_and(|folder| !folder.is_dir()) {
                         anyhow::bail!("audit_log parent is not a directory: {}", parent.display());
                     }
                 }
@@ -612,6 +654,9 @@ async fn main() -> Result<()> {
 
             println!("Config OK: {source}");
             println!("Allowed roots: {}", engine.allowed_roots_summary());
+            if engine.config().monitor_mode {
+                println!("Monitor mode: calls are logged, NOT blocked.");
+            }
             Ok(())
         }
         Commands::Explain {
@@ -628,6 +673,7 @@ async fn main() -> Result<()> {
         } => {
             let loaded = policy_from_cli(
                 config.as_deref(),
+                false,
                 preset.as_deref(),
                 allow,
                 read_only,
@@ -635,6 +681,7 @@ async fn main() -> Result<()> {
                 monitor,
             )?;
             let source = loaded.source.clone();
+            let monitor = loaded.config.monitor_mode;
             let policy = PolicyEngine::new(loaded.config)?;
             let (explanation, target) = match (tool, resource) {
                 (Some(name), _) => {
@@ -662,7 +709,9 @@ async fn main() -> Result<()> {
         }
         Commands::Completion { shell } => {
             let mut command = Cli::command();
-            clap_complete::generate(shell, &mut command, "moat", &mut std::io::stdout());
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut command, "moat", &mut script);
+            println!("{}", String::from_utf8_lossy(&script).trim_end());
             Ok(())
         }
         Commands::Wrap {
@@ -677,23 +726,32 @@ async fn main() -> Result<()> {
             max_output_bytes,
             hide_tool,
             config,
+            no_config,
             preset,
             server_command,
         } => {
+            require_explicit_config(config.as_deref(), no_config)?;
             if server_command.is_empty() {
                 eprintln!("[moat] Error: No server command specified to wrap.");
                 std::process::exit(1);
             }
 
-            let mut policy_config = policy_from_cli(
+            let loaded = policy_from_cli(
                 config.as_deref(),
+                no_config,
                 preset.as_deref(),
                 allow,
                 read_only,
                 require_approval,
                 monitor,
-            )?
-            .config;
+            )?;
+            if let Some(source) = &loaded.source {
+                eprintln!("[moat] Policy file: {}", source.display());
+            }
+            let mut policy_config = loaded.config;
+            if policy_config.monitor_mode {
+                eprintln!("[moat] Monitor mode: calls are logged, NOT blocked.");
+            }
             if let Some(path) = audit_log {
                 policy_config.audit_log = Some(path);
             }
@@ -741,8 +799,10 @@ async fn main() -> Result<()> {
             hide_tool,
             preset,
             config,
+            no_config,
             server_command,
         } => {
+            require_explicit_config(config.as_deref(), no_config)?;
             let codegen_format = match format.parse::<CodegenFormat>() {
                 Ok(fmt) => fmt,
                 Err(e) => {
@@ -751,7 +811,7 @@ async fn main() -> Result<()> {
                 }
             };
 
-            let mut policy_config = load_policy_config(config.as_deref())?.config;
+            let mut policy_config = load_policy_config(config.as_deref(), no_config)?.config;
 
             if let Some(ref p_name) = preset {
                 policy_config
@@ -992,8 +1052,10 @@ async fn main() -> Result<()> {
 
                 let mut matched_count = 0;
                 let mut violation_count = 0;
-                for line_res in reader.lines() {
+                // Half a record can end inside a character, so invalid UTF-8 is no read error.
+                for line_res in reader.split(b'\n') {
                     let line = line_res?;
+                    let line = String::from_utf8_lossy(&line);
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -1067,6 +1129,10 @@ async fn main() -> Result<()> {
                     while reader.read_until(b'\n', &mut line_buf)? != 0 {
                         if follow && !line_buf.ends_with(b"\n") {
                             break;
+                        }
+                        if line_buf.trim_ascii().is_empty() {
+                            line_buf.clear();
+                            continue;
                         }
                         if ring_buffer.len() == lines {
                             ring_buffer.pop_front();

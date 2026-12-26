@@ -87,7 +87,9 @@ impl JsonRpcResponse {
                     )
                 }
             ],
-            "isError": true
+            "isError": true,
+            // Clients of protocol version 2026-07-28 require it, older ones ignore it.
+            "resultType": "complete"
         });
 
         Self {
@@ -109,6 +111,126 @@ pub struct ToolCallParams {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResourceParams {
     pub uri: String,
+}
+
+/// `key` in lower case, as case-insensitive JSON parsers compare it. Go also takes `ſ` for `s`.
+pub(crate) fn fold_key(key: &str) -> String {
+    key.to_lowercase().replace('ſ', "s")
+}
+
+const MESSAGE_KEYS: [&str; 6] = ["jsonrpc", "id", "method", "params", "result", "error"];
+const PARAMS_KEYS: [&str; 3] = ["name", "arguments", "uri"];
+
+/// A key such as `Method` or `PARAMS`. A server that ignores the case (Go before 2025) reads it
+/// like `method`, so it would see another call than the one that was checked.
+fn misspelled_key<'a>(
+    keys: impl IntoIterator<Item = &'a String>,
+    known: &[&str],
+) -> Option<&'a str> {
+    keys.into_iter()
+        .map(String::as_str)
+        .find(|key| !known.contains(key) && known.contains(&fold_key(key).as_str()))
+}
+
+/// Reads a message of the client. Fails also if a key differs from a key of the protocol only in
+/// its case.
+pub fn parse_client_message(line: &str) -> Result<JsonRpcRequest, serde_json::Error> {
+    use serde::de::{Error, IgnoredAny};
+    let keys: std::collections::BTreeMap<String, IgnoredAny> = serde_json::from_str(line)?;
+    let request: Result<JsonRpcRequest, _> = serde_json::from_str(line);
+    let params = request.as_ref().ok().and_then(|request| {
+        let checked = ["tools/", "resources/", "prompts/"];
+        checked
+            .iter()
+            .find(|prefix| request.method.starts_with(*prefix))?;
+        request.params.as_ref()?.as_object()
+    });
+    if let Some(key) = misspelled_key(keys.keys(), &MESSAGE_KEYS)
+        .or_else(|| misspelled_key(params?.keys(), &PARAMS_KEYS))
+    {
+        return Err(Error::custom(format!("unexpected case of the key `{key}`")));
+    }
+    request
+}
+
+/// Is this a reply to a request of the server? It has no method.
+pub fn is_client_response(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|value| {
+        value.as_object().is_some_and(|message| {
+            misspelled_key(message.keys(), &MESSAGE_KEYS).is_none()
+                && !message.contains_key("method")
+                && message.contains_key("id")
+                && (message.contains_key("result") || message.contains_key("error"))
+        })
+    })
+}
+
+/// The arguments of `completion/complete` in the form of the prompt or resource they belong to.
+pub fn completion_arguments(params: &Value) -> Option<ToolCallParams> {
+    let reference = params.get("ref")?;
+    let name = reference.get("name").or_else(|| reference.get("uri"))?;
+    let argument = params.get("argument")?;
+    let mut arguments = params
+        .pointer("/context/arguments")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    arguments.insert(
+        argument.get("name")?.as_str()?.to_string(),
+        argument.get("value")?.clone(),
+    );
+    Some(ToolCallParams {
+        name: name.as_str()?.to_string(),
+        arguments: Some(Value::Object(arguments)),
+    })
+}
+
+/// The id of a message that is too long to be read, from its first and last characters.
+pub fn id_of_long_message(start: &str, end: &str) -> Option<Value> {
+    const ID: &str = r#""id"\s*:\s*(-?\d+|"[^"\\]*")"#;
+    const VERSION: &str = r#""jsonrpc"\s*:\s*"2\.0""#;
+    let first = format!(r"^\s*\{{\s*(?:{VERSION}\s*,\s*)?{ID}\s*,");
+    let last = format!(r",\s*{ID}\s*(?:,\s*{VERSION}\s*)?\}}\s*$");
+    [(first, start), (last, end)]
+        .iter()
+        .find_map(|(rule, text)| {
+            let found = regex::Regex::new(rule).ok()?.captures(text)?;
+            serde_json::from_str(&found[1]).ok()
+        })
+}
+
+/// Replaces half of a UTF-16 pair (`\ud83d` without its second half) by `\ufffd`. JavaScript
+/// writes that when it cuts a text inside an emoji; it is no valid JSON for others.
+pub fn repair_surrogates(line: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = line.as_bytes();
+    let unit = |at: usize| {
+        (bytes.get(at..at + 2)? == b"\\u")
+            .then(|| u16::from_str_radix(line.get(at + 2..at + 6)?, 16).ok())
+            .flatten()
+    };
+    let mut repaired = String::new();
+    let (mut copied, mut at) = (0, 0);
+    while let Some(found) = line[at..].find('\\') {
+        at += found;
+        let Some(first) = unit(at) else {
+            // Another escape: skip the character behind the backslash as well.
+            at += 1 + line[at + 1..].chars().next().map_or(0, char::len_utf8);
+            continue;
+        };
+        let is_pair = (0xD800..0xDC00).contains(&first)
+            && unit(at + 6).is_some_and(|second| (0xDC00..0xE000).contains(&second));
+        if !is_pair && (0xD800..0xE000).contains(&first) {
+            repaired.push_str(&line[copied..at]);
+            repaired.push_str("\\ufffd");
+            copied = at + 6;
+        }
+        at += if is_pair { 12 } else { 6 };
+    }
+    if copied == 0 {
+        return line.into();
+    }
+    repaired.push_str(&line[copied..]);
+    repaired.into()
 }
 
 impl JsonRpcRequest {
@@ -217,6 +339,23 @@ pub fn parse_file_uri_to_path(uri: &str) -> Result<PathBuf, String> {
     let after_scheme = &trimmed[7..];
     if after_scheme.is_empty() {
         return Err("Invalid file URI: missing path component".to_string());
+    }
+
+    // Some servers drop a space at the end, others open a file with a space in its name.
+    if trimmed != uri {
+        return Err("File URI starts or ends with a space; percent-encode it".to_string());
+    }
+
+    // Servers end the path at `?` or `#`, drop tabs and line breaks, and read `\` as `/`. They
+    // would open another file than the one checked. In a file name these are percent-encoded.
+    if uri
+        .chars()
+        .any(|c| matches!(c, '?' | '#' | '\\') || c.is_control())
+    {
+        return Err(
+            "File URI contains '?', '#', '\\' or a control character; percent-encode it"
+                .to_string(),
+        );
     }
 
     // 2. Separate authority (host) from path
@@ -444,6 +583,12 @@ mod tests {
 
         // Missing path
         assert!(parse_file_uri_to_path("file://").is_err());
+
+        // Parts that a server drops: it would open another file.
+        for end in [".env?x", ".env#x", ".e\tnv", ".env\\", ".env\n"] {
+            assert!(parse_file_uri_to_path(&format!("file:///srv/{end}")).is_err());
+        }
+        assert!(parse_file_uri_to_path("file:///srv/what%3F%23.txt").is_ok());
         assert!(parse_file_uri_to_path("file://localhost").is_err());
 
         // Null bytes
@@ -457,5 +602,48 @@ mod tests {
         assert!(parse_file_uri_to_path("file:///C:/test/%252e%252e/Windows").is_err());
         assert!(parse_file_uri_to_path("file:///C:/test/%252f/Windows").is_err());
         assert!(parse_file_uri_to_path("file:///C:/test/%255c/Windows").is_err());
+    }
+}
+
+#[cfg(test)]
+mod client_message_tests {
+    use super::*;
+
+    #[test]
+    fn half_of_a_surrogate_pair_is_replaced() {
+        for (line, expected) in [
+            (r#""a\ud83d""#, r#""a\ufffd""#),
+            (
+                r#""\ude00\ud83d\ud83d\ude00""#,
+                r#""\ufffd\ufffd\ud83d\ude00""#,
+            ),
+            (r#""\\ud83d""#, r#""\\ud83d""#),
+            (r#""\\\ud83dü""#, r#""\\\ufffdü""#),
+            (r#""\ud83""#, r#""\ud83""#),
+            ("\\", "\\"),
+            ("\\ü\\u", "\\ü\\u"),
+        ] {
+            assert_eq!(repair_surrogates(line), expected);
+        }
+    }
+
+    #[test]
+    fn a_key_in_another_case_is_no_second_call() {
+        let call = r#""params":{"name":"write_file","arguments":{}}"#;
+        for line in [
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"ping","Method":"tools/call",{call}}}"#),
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call",{call},"paramſ":{{}}}}"#),
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"a","Arguments":{}}}"#
+                .to_string(),
+            r#"{"jsonrpc":"2.0","id":1,"result":null,"Method":"tools/call"}"#.to_string(),
+        ] {
+            assert!(parse_client_message(&line).is_err(), "{line}");
+            assert!(!is_client_response(&line), "{line}");
+        }
+        let plain = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call",{call},"x":1}}"#);
+        assert!(parse_client_message(&plain).is_ok());
+        assert!(is_client_response(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"Name":1}}"#
+        ));
     }
 }

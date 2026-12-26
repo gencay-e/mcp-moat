@@ -53,6 +53,10 @@ pub fn diff_for_file(path: &Path, new_content: &str) -> io::Result<String> {
     const MAX_DIFF_SIZE: u64 = 1024 * 1024; // 1 MB limit for interactive diffs
 
     if let Ok(meta) = std::fs::metadata(path) {
+        // Reading a pipe or a device can wait forever.
+        if !meta.is_file() {
+            return Ok("[Not a regular file - no diff preview]".to_string());
+        }
         if meta.len() > MAX_DIFF_SIZE {
             return Ok(format!(
                 "[Large file modification ({} bytes) - diff preview omitted for performance]",
@@ -104,6 +108,12 @@ mod tests {
         assert!(diff.contains("\x1b[1;36m--- a/greeting.txt\x1b[0m"));
         assert!(diff.contains("\x1b[31m-hello"));
         assert!(diff.contains("\x1b[32m+world"));
+    }
+
+    #[test]
+    fn a_folder_or_device_has_no_preview() {
+        let preview = diff_for_file(&std::env::temp_dir(), "x").unwrap();
+        assert!(preview.contains("Not a regular file"), "{preview}");
     }
 
     #[test]

@@ -67,7 +67,11 @@ pub fn filter_environment(
                 );
             }
             !config.scrub_env
-                || !(upper.ends_with("_API_KEY")
+                || !(matches!(
+                    upper.as_str(),
+                    "TOKEN" | "SECRET" | "PASSWORD" | "API_KEY" | "SECRET_KEY" | "PGPASSWORD"
+                ) || upper.ends_with("_API_KEY")
+                    || upper.ends_with("_PAT")
                     || upper.contains("_SECRET")
                     || upper.ends_with("_TOKEN")
                     || upper.ends_with("_PASSWORD")

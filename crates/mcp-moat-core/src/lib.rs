@@ -20,7 +20,8 @@ pub use policy::{
     PresetConfig,
 };
 pub use protocol::{
-    parse_file_uri_to_path, JsonRpcError, JsonRpcRequest, JsonRpcResponse, ResourceParams,
-    ToolCallParams,
+    completion_arguments, id_of_long_message, is_client_response, parse_client_message,
+    parse_file_uri_to_path, repair_surrogates, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
+    ResourceParams, ToolCallParams,
 };
 pub use token::{TokenOptimizationStats, TokenOptimizer};

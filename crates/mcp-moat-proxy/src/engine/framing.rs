@@ -88,3 +88,165 @@ pub(super) async fn write_child_stdin(
         }
     }
 }
+
+/// Lines of any encoding. `LinesCodec` ends the stream at the first byte that is not UTF-8, for
+/// example an umlaut that a Windows program writes to stderr. Such bytes become U+FFFD here.
+pub(super) struct LossyLines(tokio_util::codec::AnyDelimiterCodec);
+
+impl LossyLines {
+    pub(super) fn new() -> Self {
+        Self(tokio_util::codec::AnyDelimiterCodec::new_with_max_length(
+            b"\n".to_vec(),
+            Vec::new(),
+            MAX_FRAME_LIMIT,
+        ))
+    }
+}
+
+fn to_line(
+    chunk: Result<Option<tokio_util::bytes::Bytes>, tokio_util::codec::AnyDelimiterCodecError>,
+) -> Result<Option<String>, LinesCodecError> {
+    use tokio_util::codec::AnyDelimiterCodecError::*;
+    match chunk {
+        Ok(chunk) => Ok(chunk.map(|bytes| {
+            let bytes = bytes.strip_suffix(b"\r").unwrap_or(&bytes);
+            String::from_utf8_lossy(bytes).into_owned()
+        })),
+        Err(MaxChunkLengthExceeded) => Err(LinesCodecError::MaxLineLengthExceeded),
+        Err(Io(error)) => Err(LinesCodecError::Io(error)),
+    }
+}
+
+impl tokio_util::codec::Decoder for LossyLines {
+    type Item = String;
+    type Error = LinesCodecError;
+
+    fn decode(
+        &mut self,
+        buf: &mut tokio_util::bytes::BytesMut,
+    ) -> Result<Option<String>, LinesCodecError> {
+        to_line(self.0.decode(buf))
+    }
+
+    fn decode_eof(
+        &mut self,
+        buf: &mut tokio_util::bytes::BytesMut,
+    ) -> Result<Option<String>, LinesCodecError> {
+        to_line(self.0.decode_eof(buf))
+    }
+}
+
+/// Like [`LossyLines`], for the output of the server: of a line that is too long, it keeps the
+/// start and the end, where the id of the message is.
+#[derive(Default)]
+pub(super) struct ServerLines {
+    /// Bytes that hold no line break.
+    seen: usize,
+    skipped: Option<(Vec<u8>, Vec<u8>)>,
+    pub(super) lost_id: Option<serde_json::Value>,
+}
+
+impl ServerLines {
+    const EDGE: usize = 512;
+
+    fn line(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(bytes)).into_owned()
+    }
+
+    /// Ends the line that is too long; `rest` are its last bytes so far.
+    fn too_long(&mut self, rest: &[u8]) -> LinesCodecError {
+        let (start, mut end) = self.skipped.take().unwrap_or_default();
+        end.extend_from_slice(&rest[rest.len().saturating_sub(Self::EDGE)..]);
+        self.lost_id = id_of_long_message(&Self::line(&start), &Self::line(&end));
+        self.seen = 0;
+        LinesCodecError::MaxLineLengthExceeded
+    }
+}
+
+impl tokio_util::codec::Decoder for ServerLines {
+    type Item = String;
+    type Error = LinesCodecError;
+
+    fn decode(
+        &mut self,
+        buf: &mut tokio_util::bytes::BytesMut,
+    ) -> Result<Option<String>, LinesCodecError> {
+        let found = buf[self.seen..].iter().position(|byte| *byte == b'\n');
+        let length = found.map_or(buf.len(), |at| self.seen + at);
+        if self.skipped.is_none() && length > MAX_FRAME_LIMIT {
+            self.skipped = Some((buf[..Self::EDGE].to_vec(), Vec::new()));
+        }
+        if found.is_some() {
+            let line = buf.split_to(length + 1);
+            if self.skipped.is_some() {
+                return Err(self.too_long(&line[..length]));
+            }
+            self.seen = 0;
+            return Ok(Some(Self::line(&line[..length])));
+        }
+        self.seen = length;
+        if let Some((_, end)) = &mut self.skipped {
+            end.extend_from_slice(&buf[length.saturating_sub(Self::EDGE)..]);
+            end.drain(..end.len().saturating_sub(Self::EDGE));
+            buf.clear();
+            self.seen = 0;
+        }
+        Ok(None)
+    }
+
+    fn decode_eof(
+        &mut self,
+        buf: &mut tokio_util::bytes::BytesMut,
+    ) -> Result<Option<String>, LinesCodecError> {
+        if let Some(line) = self.decode(buf)? {
+            return Ok(Some(line));
+        }
+        if self.skipped.is_some() {
+            return Err(self.too_long(&[]));
+        }
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        self.seen = 0;
+        Ok(Some(Self::line(&buf.split())))
+    }
+}
+
+#[cfg(test)]
+mod lossy_lines_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bytes_that_are_not_utf8_do_not_end_the_stream() {
+        let input: &[u8] = b"a\xfcb\r\n\xff\nlast";
+        let lines: Vec<String> = FramedRead::new(input, LossyLines::new())
+            .map(|line| line.unwrap())
+            .collect()
+            .await;
+        assert_eq!(lines, ["a\u{fffd}b", "\u{fffd}", "last"]);
+    }
+
+    #[tokio::test]
+    async fn a_line_that_is_too_long_leaves_its_id() {
+        let long = "x".repeat(MAX_FRAME_LIMIT);
+        let input = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\"{long}\"}}\n{{}}\r\n{{\"result\":{{\"id\":1,\"t\":\"{long}\"}},\"jsonrpc\":\"2.0\",\"id\":\"b\"}}\n{{\"result\":{{\"t\":\"{long}\",\"id\":1}}}}\nend"
+        );
+        let mut lines = FramedRead::new(input.as_bytes(), ServerLines::default());
+        let mut seen = Vec::new();
+        let mut ended = false;
+        loop {
+            match lines.next().await {
+                Some(Ok(line)) => seen.push(line),
+                Some(Err(_)) => {
+                    let id = lines.decoder_mut().lost_id.take();
+                    seen.push(format!("lost {}", serde_json::json!(id)));
+                    ended = true;
+                }
+                None if ended => ended = false,
+                None => break,
+            }
+        }
+        assert_eq!(seen, ["lost 7", "{}", "lost \"b\"", "lost null", "end"]);
+    }
+}

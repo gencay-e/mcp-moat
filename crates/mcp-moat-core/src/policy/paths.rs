@@ -198,7 +198,11 @@ impl PolicyEngine {
                 return None;
             };
             let name = name.to_string_lossy();
-            let plain = |name: &str| spelling(name).trim_end_matches([' ', '.']).to_lowercase();
+            let plain = |name: &str| {
+                folded(&spelling(name))
+                    .trim_end_matches([' ', '.'])
+                    .to_string()
+            };
             let names = [plain(&name), plain(&percent_decode_repeatedly(&name))];
             self.config
                 .blocked_files
@@ -352,6 +356,13 @@ fn path_comparison_key(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// One form for names that a file system without upper and lower case can take for the same file.
+/// macOS also takes `ſ` for `s`, `ß` for `ss` and the single character `ﬁ` for `fi`.
+pub(super) fn folded(name: &str) -> String {
+    let name: String = name.nfkc().collect();
+    name.to_lowercase().replace('ß', "ss").nfc().collect()
+}
+
 /// One spelling for names that a server can take for the same file: composed characters, and a
 /// normal space for every Unicode space. server-filesystem compares names like this.
 fn spelling(name: &str) -> String {
@@ -399,9 +410,7 @@ pub(super) fn same_file_or_path(a: &Path, b: &Path) -> bool {
         #[cfg(windows)]
         (Some(a), Some(b)) => path_comparison_key(&a) == path_comparison_key(&b),
         #[cfg(target_os = "macos")]
-        (Some(a), Some(b)) => {
-            a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-        }
+        (Some(a), Some(b)) => folded(&a.to_string_lossy()) == folded(&b.to_string_lossy()),
         #[cfg(not(any(windows, target_os = "macos")))]
         (Some(a), Some(b)) => a == b,
         _ => false,

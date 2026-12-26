@@ -167,7 +167,7 @@ pub fn is_modifying_tool(tool_name: &str, custom_tools: &[String]) -> bool {
 
 /// Settings of MCP clients and coding agents, and project files that run commands on their own.
 /// Whoever can write them can register an MCP server or a hook that runs outside of moat.
-const PROTECTED_AGENT_SETTINGS: [&str; 26] = [
+const PROTECTED_AGENT_SETTINGS: [&str; 42] = [
     ".mcp.json",
     "mcp.json",
     "mcp_config.json",
@@ -188,19 +188,89 @@ const PROTECTED_AGENT_SETTINGS: [&str; 26] = [
     ".roo",
     ".kiro",
     ".zed",
+    ".crush.json",
+    "crush.json",
+    ".aider.conf.yml",
+    ".amazonq",
+    ".clinerules",
+    ".trae",
+    ".junie",
+    ".factory",
+    ".amp",
+    ".augment",
     ".idea",
     ".devcontainer",
     ".devcontainer.json",
     ".husky",
     ".githooks",
     ".envrc",
+    // Read by `npx`, `uvx` and similar programs, which start MCP servers.
+    ".npmrc",
+    ".pnpmfile.cjs",
+    ".yarnrc.yml",
+    "bunfig.toml",
+    "uv.toml",
+    "node_modules",
 ];
+
+/// True if a word in the name says that the tool reads (`obsidian_get_file_contents`, `readMedia`).
+pub(super) fn reads_by_name(tool_name: &str) -> bool {
+    const WORDS: [&str; 32] = [
+        "read",
+        "get",
+        "list",
+        "ls",
+        "search",
+        "find",
+        "view",
+        "show",
+        "cat",
+        "head",
+        "tail",
+        "grep",
+        "fetch",
+        "open",
+        "stat",
+        "info",
+        "tree",
+        "diff",
+        "status",
+        "log",
+        "query",
+        "describe",
+        "load",
+        "check",
+        "count",
+        "analyze",
+        "inspect",
+        "validate",
+        "parse",
+        "summarize",
+        "exists",
+        "preview",
+    ];
+    let mut spaced = String::new();
+    for c in tool_name.chars() {
+        if c.is_uppercase() {
+            spaced.push(' ');
+        }
+        spaced.extend(c.to_lowercase());
+    }
+    spaced
+        .split(|c: char| !c.is_alphanumeric())
+        .chain(
+            tool_name
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric()),
+        )
+        .any(|word| WORDS.contains(&word))
+}
 
 pub(super) fn is_protected_system_file(path: &Path) -> bool {
     // 1. Component-based check: if any segment in the path hierarchy matches protected directories or files
     for comp in path.components() {
         if let Component::Normal(os_str) = comp {
-            let seg = os_str.to_string_lossy().to_lowercase();
+            let seg = folded(&os_str.to_string_lossy());
             let seg_trimmed = seg.trim_end_matches([' ', '.']);
             if seg_trimmed == ".git"
                 || seg_trimmed == ".vscode"
@@ -226,7 +296,7 @@ pub(super) fn is_protected_system_file(path: &Path) -> bool {
     }
 
     // 2. String-based check for raw strings, prefixes, suffixes, and substring patterns
-    let s_raw = path.to_string_lossy().to_lowercase().replace('\\', "/");
+    let s_raw = folded(&path.to_string_lossy()).replace('\\', "/");
     let s = s_raw.trim_end_matches([' ', '.']);
     s == "moat.toml"
         || s == "fence.toml"

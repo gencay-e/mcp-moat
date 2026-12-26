@@ -39,12 +39,12 @@ A real run of moat in front of `@modelcontextprotocol/server-filesystem`, allowe
 $ moat audit query audit.jsonl --violations-only
 #4 [Outbound] method=dlp_redaction -> - [DLP: 4 redacted]
 #5 [Inbound]  method=tools/call   tool=read_file    -> BLOCK (Path outside boundary: path '/srv/demo/.ssh/id_ed25519' is not within allowed root '/srv/demo/project')
-#6 [Inbound]  method=tools/call   tool=write_file   target=/srv/demo/project/.env -> ASK_OPERATOR [Operator: Deny] (Attempted modification of protected configuration/hook: /srv/demo/project/.env)
+#6 [Inbound]  method=tools/call   tool=write_file   target=/srv/demo/project/.env -> ASK_OPERATOR [Operator: Deny] (Attempted modification of protected configuration/hook: /srv/demo/project/.env. Call: write_file [/srv/demo/project/.env] ({"content":"X=1","path":"/srv/demo/project/.env"}))
 
 $ moat audit verify audit.jsonl
 [moat] Audit Log Integrity Check: PASSED
   Path:                  audit.jsonl
-  Verified Records:      6
+  Verified Records:      7
   Cryptographic Chain:   INTACT (SHA-256)
 ```
 
@@ -54,7 +54,7 @@ The output is from a run of `scripts/demo.py` and is shortened (timestamps and e
 
 * **Path jail.** File paths in tool calls must stay inside the directories given with `--allow` (or `allowed_paths` in `moat.toml`). Paths with `..`, percent-encoded or double-encoded traversal, and `file://` URIs for `resources/read` and `resources/subscribe` are checked the same way. The jail is checked first: a call with a path outside the jail is blocked whatever the tool name or the other arguments are, also when it carries a command.
 * **UNC and NT paths.** Paths starting with `\\`, `//`, `\??\`, `/??/`, `\device\` or `/device/` are rejected before any file system access, as are the `\GLOBAL??\`, `\GLOBALROOT\`, `\DosDevices\`, `\SystemRoot\`, `\BaseNamedObjects\`, `\ArcName\` and `\KernelObjects\` namespaces. Separators are normalized first, so mixed forms such as `\/?\C:\` are caught too. This is a text check. It has not been verified against a real SMB or NTLM scenario on Windows.
-* **Protected files.** Writes to files such as `.git`, `.gitmodules`, `.gitconfig`, `.env`, `moat.toml`, `.vscode`, `.github`, the audit log, SSH keys and AWS credentials always need operator approval. The file passed to `--config` is added to this list automatically, so an agent cannot rewrite the policy that guards it.
+* **Protected files.** Writes to files such as `.git`, `.gitmodules`, `.gitconfig`, `.env`, `moat.toml`, `.vscode`, `.github`, the audit log, SSH keys and AWS credentials always need operator approval. moat goes by the tool name: a tool you allowed yourself also asks if its name does not say that it only reads, but one like `get_or_create` counts as reading; name it in `custom_modifying_tools`. The file passed to `--config` is added to this list automatically, so an agent cannot rewrite the policy that guards it.
 * **Read-only mode.** `--read-only` blocks tools that look like they modify files, based on tool name prefixes and suffixes, and tools listed in `custom_modifying_tools`.
 * **Blocked commands.** `blocked_commands` rules are tokenized: whitespace is collapsed, path prefixes such as `/bin/rm` are resolved to the program name, and combined short flags are compared as sets. `blocked_commands_regex` patterns are checked against shell segments and recognized nested wrappers. The matcher covers `sh`/`bash`/`zsh -c`, `cmd /c`, `powershell`/`pwsh -c`, and process wrappers such as `env`, `nohup`, `nice`, `timeout`, and `xargs`. Examples such as `sh -c 'rm -rf /'` and `echo ok && bash -c 'rm -rf /'` match an anchored destructive regex. `rm -rf /tmp/build` still goes to the operator prompt. The matcher is not a complete shell parser; see [SECURITY.md](https://github.com/gencay-e/mcp-moat/blob/main/SECURITY.md).
 * **Shell metacharacters.** `;`, `&&`, `||`, and `|` separate command segments for blocked-command checks. Other syntax and expansion can still require operator approval. PowerShell encoded-command flags are blocked.
@@ -72,12 +72,12 @@ Not covered: secrets in other formats, Base64-encoded secrets (unless the heuris
 
 ### Operator prompts
 
-For actions that need approval, `moat` asks on the terminal device directly (`/dev/tty` on Unix, `CONIN$` on Windows), so the JSON-RPC stream on stdin and stdout is not disturbed. File changes are shown as a diff. Under `require_approval_on_write`, `[a]llow always` is scoped to the tool and the canonical target path (or complete target-path set); it does not grant tool-wide or summary-wide permission. A write without a target path cannot receive a persistent approval. Without `require_approval_on_write`, `[a]llow always` applies to every later call of that tool in the session. Shell commands are remembered only for the exact command. With `--no-prompt`, every action that needs approval is denied.
+For actions that need approval, `moat` asks on the terminal device directly (`/dev/tty` on Unix, `CONIN$` on Windows), so the JSON-RPC stream on stdin and stdout is not disturbed. A `write_file` call is shown with a diff. Under `require_approval_on_write`, `[a]llow always` is scoped to the tool and the canonical target path (or complete target-path set); it does not grant tool-wide or summary-wide permission. A write without a target path cannot receive a persistent approval. Without `require_approval_on_write`, `[a]llow always` applies to every later call of that tool in the session; for a protected file such as `.env` it covers only the identical call. Shell commands are remembered only for the exact command. With `--no-prompt`, every action that needs approval is denied.
 
 ### Stream handling
 
 * A line longer than 16 MB from the server is dropped and reported to the client as a JSON-RPC error. A client line of that size is answered with an error and ends the session.
-* `stderr` of the child process is drained in its own task, so the child cannot block on a full pipe.
+* `stderr` of the child process is drained in its own task, so the child cannot block on a full pipe. Colors and control characters are removed. While an approval prompt is open, the output waits (up to 1 MB) and appears after the answer.
 * `ping` requests are passed on with priority.
 * On Ctrl+C the child process is terminated and `moat` exits with code 130.
 * `--monitor` (alias `--audit-only`) does not block. It forwards everything and logs what would have been blocked. The terminal diagnostic names the tool and a fixed category (for example "path outside allowed folder"), never the path from the request.
@@ -158,7 +158,7 @@ Create a default `moat.toml` in the current directory:
 moat init
 ```
 
-Wrap an MCP server. Everything after `--` is the server command.
+Use it with `moat wrap --config moat.toml ...`. The examples below are for a folder without a `moat.toml`; if there is one, add `--config moat.toml` or `--no-config`. Everything after `--` is the server command.
 
 ```bash
 # Filesystem server, limited to the current directory
@@ -181,7 +181,7 @@ Presets: `filesystem`, `git`, `fetch`, `sqlite`, `memory`, `postgres`, `playwrig
 
 ### Configuration (`moat.toml`)
 
-`moat` reads `moat.toml` from the current directory, or the file given with `--config`.
+Give the file with `--config`. `moat wrap` and `moat codegen` do not start if there is a `moat.toml` in the current directory and neither `--config` nor `--no-config` is given: the file could have come with a cloned project and turn the protection off. `check` and `explain` read `./moat.toml` by default. Keep the file outside projects that you did not write yourself.
 
 Relative paths written in the file (`allowed_paths`, `audit_log`, `protected_files` and `allowed_paths` of presets under `[presets.<name>]`) are resolved against the folder that contains the file, so a config works the same from any working directory. Paths from command-line flags such as `--allow`, and the built-in default (`allowed_paths = ["."]` when the key is missing), stay relative to the current working directory. Built-in presets do not change `allowed_paths` and never turn off `read_only` or `require_approval_on_write` from the file.
 
@@ -195,7 +195,8 @@ Relative paths written in the file (`allowed_paths`, `audit_log`, `protected_fil
 # Allowed root paths for filesystem access.
 allowed_paths = ["."]
 
-# Block all tools that look like they modify files.
+# Block all tools that look like they modify files. moat goes by the name of the tool: a tool such
+# as merge_pull_request or kill_process that you add to always_allow_tools still runs.
 read_only = false
 
 # Require operator approval for writes inside allowed directories.
@@ -241,6 +242,11 @@ always_allow_tools = [
 # (/etc/passwd, ../x, ~/x, C:\\x). It cannot recognize a plain name such as "notes.txt" under an
 # unknown argument name; list that name here.
 # custom_path_keys = ["document", "image"]
+
+# Argument names of your own tools that hold a command. moat knows common names (command, cmd, argv,
+# *_command, script, code, ...). List any other name before you add such a tool to
+# always_allow_tools: a command it does not recognize runs without a question.
+# custom_command_keys = ["instruction"]
 
 compact_schemas = false
 # max_output_bytes = 16384
@@ -343,6 +349,8 @@ Edit `claude_desktop_config.json` (Windows: `%APPDATA%\Claude\`, macOS: `~/Libra
 }
 ```
 
+If your project has a `moat.toml`, add `"--config", "/path/to/moat.toml"` or `"--no-config"` after `"wrap"`.
+
 ---
 
 ## Tested against real MCP servers
@@ -362,9 +370,9 @@ Server versions are pinned in the script: `@modelcontextprotocol/server-filesyst
 * **Authorization.** A tool is allowed without the operator only if it is listed in `always_allow_tools` or `custom_always_allow_tools`, is enabled by a preset, or has the exact name of a tool of `@modelcontextprotocol/server-filesystem` (`read_file`, `read_text_file`, `read_media_file`, `read_multiple_files`, `write_file`, `edit_file`, `append_file`, `copy_file`, `create_directory`, `list_directory`, `list_directory_with_sizes`, `directory_tree`, `move_file`, `search_files`, `get_file_info`, `list_allowed_directories`). A name that only looks like a file tool (`read_*`, `write_*`, `get_*`) or a look-alike (`rm`, `cat`, `shred`, `delete_file`) never authorizes a tool. An unlisted tool that modifies needs operator approval (denied with `--no-prompt`), any other unlisted tool is blocked. List the tool in `always_allow_tools` or `custom_always_allow_tools` to allow it.
 * **Classification is not authorization.** `custom_modifying_tools` marks a tool as modifying: `--read-only` blocks it and it counts as a write. It does not allow the tool. Add the tool to `always_allow_tools` as well if it should run without a prompt.
 * **Commands.** A call with a command argument is never allowed automatically. It is blocked (blocked command) or needs operator approval. A tool that is not authorized and does not modify is blocked before its command is looked at.
-* **Tools without a path.** Tools with a file-like name that take no path (`get-sum`) need `non_file_tools = ["get-sum"]`, otherwise mcp-moat blocks them because it finds no path to check. This includes calls without arguments. `list_allowed_directories` is exempt. `non_file_tools` does not allow a tool; paths that are present are still checked. The presets list their own pathless tools (see below).
+* **Tools without a path.** Tools with a file-like name that take no path (`get-sum`) need `non_file_tools = ["get-sum"]`, otherwise mcp-moat blocks them because it finds no path to check. This includes calls without arguments. `list_allowed_directories` is exempt. `non_file_tools` does not allow a tool; paths that are present are still checked. Also list your own writing tools that take no path, such as `deploy`: with `require_approval_on_write`, "always" then covers one call only. The presets list their own pathless tools (see below).
 * **URLs and paths.** Only local paths and `file://` URIs are checked as paths. An `http://` or `https://` URL in a URL argument (`url`, `uri`, `href`, `*_url`) is not a path and is not jail-checked. The tool that fetches it must still be authorized (listed or enabled by a preset). An `http(s)` URL in a path argument (`path`, `file`) is rejected, and `file://` URLs and bare paths in a URL argument are jail-checked.
-* **Presets.** `filesystem`: read tools and the standard filesystem tools are allowed, `delete_file` needs approval. `git`: read tools, `git_add`, `git_commit` and `git_create_branch` are allowed; `git_checkout`, `git_push`, `git_reset` and `git_merge` need approval. `fetch`: sets `read_only`, so `http_post`, `http_put`, `http_delete` and `http_patch` are blocked; `fetch`, `http_get`, `read_url` and `web_search` are allowed. `sqlite`: `read_query`, `list_tables`, `describe_table` and `show_schema` are allowed, `write_query`, `execute_query`, `create_table` and `drop_table` need approval. `memory`: `read_graph`, `search_nodes` and `open_nodes` are allowed, the tools that create, delete or add need approval. `postgres`: `read_query`, `list_tables`, `describe_table` and `show_schema` are allowed; writes need approval. `@modelcontextprotocol/server-postgres` exposes a generic `query` tool that needs approval even for `SELECT`. `playwright`: navigation and snapshots without a filename are allowed. `browser_evaluate`, uploads, downloads, screenshots and snapshots with a filename need approval. The pinned Playwright server does not expose a download tool. The pathless tools of `sqlite`, `memory`, `fetch` and `postgres` are exempted from the path requirement by their preset, not by their name. Without the preset they are unknown tools.
+* **Presets.** `filesystem`: read tools and the standard filesystem tools are allowed, `delete_file` needs approval. `git`: read tools, `git_add`, `git_commit` and `git_create_branch` are allowed; `git_checkout`, `git_push`, `git_reset` and `git_merge` need approval. `fetch`: sets `read_only`, so `http_post`, `http_put`, `http_delete` and `http_patch` are blocked; `fetch`, `http_get`, `read_url` and `web_search` are allowed. `sqlite`: `read_query`, `list_tables`, `describe_table` and `show_schema` are allowed, `write_query`, `execute_query`, `create_table`, `drop_table` and `append_insight` need approval. `memory`: `read_graph`, `search_nodes` and `open_nodes` are allowed, the tools that create, delete or add need approval. `postgres`: `read_query`, `list_tables`, `describe_table` and `show_schema` are allowed; writes need approval. `@modelcontextprotocol/server-postgres` exposes a generic `query` tool that needs approval even for `SELECT`. `playwright`: navigation, snapshots, search, console and network lists are allowed as long as they get no filename. Clicks, input, `browser_evaluate`, uploads, downloads, screenshots and any result written to a file need approval. The pinned Playwright server does not expose a download tool. The pathless tools of `sqlite`, `memory`, `fetch` and `postgres` are exempted from the path requirement by their preset, not by their name. Without the preset they are unknown tools.
 * Argument names that look like paths but are not can be listed in `ignore_path_keys`. That is an operator decision: the keys are ignored for every tool of the policy. The presets ignore keys for their own tools only: git for `target`, `revision`, `branch_name` and similar (on `git_*` tools), memory for `from` and `to` (on the memory tools).
 * New files in directories that do not exist yet are checked through the deepest existing ancestor. Remaining segments must pass strict lexical validation.
 
@@ -394,7 +402,7 @@ Crates:
 | `mcp-moat-core` | policy engine, path checks, secret masking, audit chain |
 | `mcp-moat-proxy` | stdio proxy, mock server for tests |
 | `mcp-moat-tty` | terminal prompts, diffs, approval cache |
-| `mcp-moat-cli` | the `moat` binary |
+| `mcp-moat` | the `moat` binary |
 
 ## License
 

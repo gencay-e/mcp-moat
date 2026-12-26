@@ -24,8 +24,8 @@ pub(super) fn is_relative_path_text(s: &str) -> bool {
     !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
-/// A relative path next to a base directory key (`repo_path`, `cwd`, ...) is meant relative to
-/// that directory, not relative to the working directory of mcp-moat. The joined path is checked.
+/// A relative path next to a base directory key (`repo_path`, `cwd`, ...) can be meant relative to
+/// that directory instead of the working directory of mcp-moat. The joined path is checked too.
 pub(super) fn resolve_against_base(base: &Option<String>, value: &str) -> String {
     match base {
         Some(b) if is_relative_path_text(value) => {
@@ -46,6 +46,17 @@ pub(super) fn is_url_key(k_norm: &str) -> bool {
 pub(super) fn is_http_url(s: &str) -> bool {
     let lower = s.trim_start().to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// `http://x/../../../a` is a path for a server that joins it with a folder.
+fn leaves_its_start(url: &str) -> bool {
+    let mut depth = 0;
+    url.split(['/', '\\'])
+        .filter(|part| !matches!(*part, "" | "."))
+        .any(|part| {
+            depth += if part == ".." { -1 } else { 1 };
+            part == ".." && depth <= 0
+        })
 }
 
 /// Adds the value of a path-like argument to the paths that are checked. `file://` URIs are
@@ -74,11 +85,14 @@ pub(super) fn push_path_candidate(
     paths.push(resolve_against_base(base, value));
 }
 
+/// `as_written`: check a relative path also without the base directory. A server that does not
+/// know `cwd` ignores it and opens the path as it is. Only git tools need `repo_path`.
 pub(super) fn extract_paths_with_ignored_keys(
     val: &serde_json::Value,
     paths: &mut Vec<String>,
     custom_path_keys: &[String],
     ignore_keys: &[String],
+    as_written: bool,
 ) {
     match val {
         serde_json::Value::Object(map) => {
@@ -96,6 +110,9 @@ pub(super) fn extract_paths_with_ignored_keys(
                 "dir",
                 "cwd",
                 "folder",
+                "dst",
+                "dstpath",
+                "dstfile",
                 "dest",
                 "destination",
                 "destpath",
@@ -162,29 +179,47 @@ pub(super) fn extract_paths_with_ignored_keys(
                 "sourcepaths",
             ];
 
-            let base: Option<String> = map.iter().find_map(|(k, v)| {
-                let kn = k.to_lowercase().replace(['_', '-'], "");
-                if BASE_DIR_KEYS.contains(&kn.as_str()) {
-                    v.as_str().map(String::from)
-                } else {
-                    None
-                }
-            });
-            let no_base: Option<String> = None;
+            // Every base directory in the call: moat does not know which one the server uses.
+            let mut bases: Vec<Option<String>> = map
+                .iter()
+                .filter(|(k, _)| {
+                    let kn = norm_key(k);
+                    BASE_DIR_KEYS.contains(&kn.as_str())
+                })
+                .filter_map(|(_, v)| v.as_str().map(|base| Some(base.to_string())))
+                .collect();
+            // Every path is joined with every base. A real call has one or two; for a hundred, the
+            // `..` below blocks the call instead of making moat slow.
+            if bases.len() > 8 {
+                paths.push("..".to_string());
+                bases.clear();
+            }
+            if as_written || bases.is_empty() {
+                bases.push(None);
+            }
 
-            for (k, v) in map {
-                let k_norm = k.to_lowercase().replace(['_', '-'], "");
-                let ignored = ignore_keys
-                    .iter()
-                    .any(|ik| ik.to_lowercase().replace(['_', '-'], "") == k_norm);
-                let base_ref = if BASE_DIR_KEYS.contains(&k_norm.as_str()) {
-                    &no_base
-                } else {
-                    &base
+            // `path` first: the file that most tools write is the one to show in a prompt.
+            let (first, others): (Vec<_>, Vec<_>) = map.iter().partition(|(k, _)| *k == "path");
+            for (k, v) in first.into_iter().chain(others) {
+                let k_norm = norm_key(k);
+                let ignored = ignore_keys.iter().any(|ik| norm_key(ik) == k_norm);
+                let mut push = |value: &str, url_key: bool| {
+                    if BASE_DIR_KEYS.contains(&k_norm.as_str()) || !is_relative_path_text(value) {
+                        push_path_candidate(paths, value, &None, url_key);
+                    } else {
+                        for base in &bases {
+                            push_path_candidate(paths, value, base, url_key);
+                        }
+                        // `path` of a git tool can also be the repository.
+                        if !as_written
+                            && ["path", "directory"].contains(&k_norm.as_str())
+                            && Path::new(value).is_dir()
+                        {
+                            push_path_candidate(paths, value, &None, url_key);
+                        }
+                    }
                 };
-                let matches_custom = custom_path_keys
-                    .iter()
-                    .any(|ck| ck.to_lowercase().replace(['_', '-'], "") == k_norm);
+                let matches_custom = custom_path_keys.iter().any(|ck| norm_key(ck) == k_norm);
                 let is_path_key = !ignored
                     && (matches_custom
                         || single_keys.iter().any(|sk| *sk == k_norm)
@@ -204,23 +239,59 @@ pub(super) fn extract_paths_with_ignored_keys(
                 if is_path_key {
                     let url_key = is_url_key(&k_norm);
                     if let Some(s) = v.as_str() {
-                        push_path_candidate(paths, s, base_ref, url_key);
+                        push(s, url_key);
+                        // Python servers also accept a list written as a JSON string.
+                        if s.trim_start().starts_with('[') {
+                            if let Ok(items) = serde_json::from_str::<Vec<String>>(s) {
+                                for item in &items {
+                                    push(item, url_key);
+                                }
+                            }
+                        }
                     } else if let Some(arr) = v.as_array() {
                         for item in arr {
                             if let Some(s) = item.as_str() {
-                                push_path_candidate(paths, s, base_ref, url_key);
+                                push(s, url_key);
+                            }
+                        }
+                    } else if let Some(files) = v.as_object().filter(|_| {
+                        matches_custom
+                            || (k_norm.starts_with("file") && k_norm.ends_with('s'))
+                            || ["filemap", "pathcontents"].contains(&k_norm.as_str())
+                            || ["files", "paths", "folders", "directories"]
+                                .iter()
+                                .any(|end| k_norm.ends_with(end))
+                    }) {
+                        // `{"files": {"src/a.txt": "content"}}`, but not the routes of an OpenAPI
+                        // file, `{"paths": {"/users": {"get": {}}}}`
+                        let all_texts = files.values().all(|v| v.is_string() || v.is_null());
+                        for name in files.keys() {
+                            if k_norm != "paths" || all_texts || is_evident_name(name) {
+                                push(name, url_key);
                             }
                         }
                     }
                 }
                 if v.is_object() || v.is_array() {
-                    extract_paths_with_ignored_keys(v, paths, custom_path_keys, ignore_keys);
+                    extract_paths_with_ignored_keys(
+                        v,
+                        paths,
+                        custom_path_keys,
+                        ignore_keys,
+                        as_written,
+                    );
                 }
             }
         }
         serde_json::Value::Array(arr) => {
             for item in arr {
-                extract_paths_with_ignored_keys(item, paths, custom_path_keys, ignore_keys);
+                extract_paths_with_ignored_keys(
+                    item,
+                    paths,
+                    custom_path_keys,
+                    ignore_keys,
+                    as_written,
+                );
             }
         }
         _ => {}
@@ -229,7 +300,7 @@ pub(super) fn extract_paths_with_ignored_keys(
 
 /// Argument names whose values are text. Text is only treated as a path if it is exactly the
 /// absolute path of an existing file.
-const TEXT_KEYS: [&str; 19] = [
+const TEXT_KEYS: [&str; 20] = [
     "content",
     "contents",
     "text",
@@ -249,15 +320,13 @@ const TEXT_KEYS: [&str; 19] = [
     "newtext",
     "oldstring",
     "newstring",
+    "thought",
 ];
 
 /// Argument names whose values are a command. The command filter handles a string or a list of
 /// strings: it blocks the call or asks the operator. Anything nested deeper is searched for paths.
-const COMMAND_KEYS: [&str; 14] = [
-    "command",
-    "cmd",
-    "commandline",
-    "exec",
+const COMMAND_KEYS: [&str; 11] = [
+    "executable",
     "program",
     "line",
     "args",
@@ -277,15 +346,32 @@ pub(super) fn extract_evident_paths(
     ignore_keys: &[String],
     is_text: bool,
 ) {
+    visit_evident_paths(val, paths, ignore_keys, is_text, true);
+}
+
+/// Names in an object can be paths as well, but not patterns such as `~/*` in a tsconfig.
+fn is_evident_name(name: &str) -> bool {
+    !name.contains('*') && is_evident_path(name, false)
+}
+
+fn visit_evident_paths(
+    val: &serde_json::Value,
+    paths: &mut Vec<String>,
+    ignore_keys: &[String],
+    is_text: bool,
+    names_are_checked: bool,
+) {
     match val {
         serde_json::Value::String(s) => {
-            // Leading spaces or percent-encoding would make an absolute path look relative.
+            // Leading spaces or percent-encoding would make an absolute path look relative, and a
+            // file name can end with a space.
             let trimmed = s.trim();
             let decoded = percent_decode_repeatedly(trimmed);
-            for candidate in [trimmed, decoded.as_str()] {
+            let mut candidates = vec![s.as_str(), trimmed, decoded.as_str()];
+            candidates.dedup();
+            for candidate in candidates {
                 if is_evident_path(candidate, is_text) {
                     push_path_candidate(paths, candidate, &None, false);
-                    break;
                 }
             }
         }
@@ -296,15 +382,26 @@ pub(super) fn extract_evident_paths(
         }
         serde_json::Value::Object(map) => {
             for (k, v) in map {
-                let k_norm = k.to_lowercase().replace(['_', '-'], "");
-                if ignore_keys
-                    .iter()
-                    .any(|ik| ik.to_lowercase().replace(['_', '-'], "") == k_norm)
-                    || (COMMAND_KEYS.contains(&k_norm.as_str())
-                        && !extract_strings_from_value(v).is_empty()
-                        && !v
-                            .as_array()
-                            .is_some_and(|items| items.iter().any(|i| !i.is_string())))
+                let k_norm = norm_key(k);
+                if names_are_checked && is_evident_name(k) {
+                    push_path_candidate(paths, k, &None, false);
+                }
+                if ignore_keys.iter().any(|ik| norm_key(ik) == k_norm) {
+                    // The value is no path, but an object in it has arguments of its own.
+                    let objects = match v {
+                        serde_json::Value::Array(items) => items.iter().collect(),
+                        _ => vec![v],
+                    };
+                    for value in objects.into_iter().filter(|v| v.is_object()) {
+                        visit_evident_paths(value, paths, ignore_keys, false, false);
+                    }
+                    continue;
+                }
+                if (is_command_key(&k_norm) || COMMAND_KEYS.contains(&k_norm.as_str()))
+                    && !extract_strings_from_value(v).is_empty()
+                    && !v
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|i| !i.is_string()))
                 {
                     continue;
                 }
@@ -343,8 +440,41 @@ fn is_unc_with_slashes(s: &str) -> bool {
 /// exists. The last condition keeps API routes (`/v1/users`) and XPath (`//button`) out. In a
 /// text argument only the absolute path of an existing file counts.
 fn is_evident_path(s: &str, is_text: bool) -> bool {
-    if s.is_empty() || s.contains('\n') {
+    if s.is_empty() {
         return false;
+    }
+    // Text of several lines is no path, except for a server that resolves the `..` in
+    // `/x\n/../etc/passwd` before it opens the file.
+    if s.contains('\n') {
+        let mut resolved: Vec<&str> = Vec::new();
+        for segment in s.split('/').filter(|segment| !["", "."].contains(segment)) {
+            if segment == ".." {
+                resolved.pop();
+            } else {
+                resolved.push(segment);
+            }
+        }
+        let absolute = s.starts_with('/')
+            && resolved
+                .first()
+                .is_some_and(|first| Path::new("/").join(first).exists());
+        let starts_as_path = absolute
+            || has_drive_prefix(s)
+            || ["./", "../", "~/", ".\\", "..\\", "~\\"]
+                .iter()
+                .any(|start| s.starts_with(start));
+        // If a line break is left, it is a text such as a stack trace.
+        let left = resolved.iter().any(|segment| segment.contains('\n'));
+        return !is_text && starts_as_path && !left && has_traversal_component(s);
+    }
+    // On Windows two separators start a network or device path. Never ask the file system about
+    // it: the question alone opens a connection to that server.
+    // Three or more are a local path (`///Windows/win.ini`).
+    let rest = s.trim_start_matches(['/', '\\']);
+    let separators = s.len() - rest.len();
+    if cfg!(windows) && separators > 1 {
+        let local = separators > 2 && !rest.starts_with(' ') && !rest.is_empty();
+        return !is_text && (local || !s.starts_with("//") || is_unc_with_slashes(s));
     }
     if is_text {
         let path = Path::new(s);
@@ -357,7 +487,7 @@ fn is_evident_path(s: &str, is_text: bool) -> bool {
         || s == "~"
         || s.starts_with("~/")
         || s.starts_with("~\\")
-        || (has_traversal_component(s) && !is_http_url(s))
+        || (has_traversal_component(s) && (!is_http_url(s) || leaves_its_start(s)))
     {
         return true;
     }
@@ -365,6 +495,77 @@ fn is_evident_path(s: &str, is_text: bool) -> bool {
         && s.split('/')
             .find(|segment| !segment.is_empty())
             .is_some_and(|first| Path::new("/").join(first).exists())
+}
+
+/// Arguments that hold plain text, also if the text is JSON (a file to write, a search pattern).
+const PLAIN_TEXT_KEYS: [&str; 22] = [
+    "content",
+    "contents",
+    "text",
+    "body",
+    "message",
+    "prompt",
+    "description",
+    "title",
+    "comment",
+    "sql",
+    "pattern",
+    "regex",
+    "glob",
+    "oldtext",
+    "newtext",
+    "oldstring",
+    "newstring",
+    "oldstr",
+    "newstr",
+    "newcontent",
+    "oldcontent",
+    "thought",
+];
+
+/// The official Python SDK turns a string argument that holds a JSON object or list into that
+/// object or list if the tool does not take text there, because some clients send it like that.
+/// Returns the arguments as such a server sees them, or `None` if there is no such string.
+/// An error means that Python may read a value that moat cannot (`NaN`, very deep nesting).
+pub(super) fn decode_json_strings(
+    args: Option<&serde_json::Value>,
+) -> std::result::Result<Option<serde_json::Value>, String> {
+    let Some(map) = args.and_then(|args| args.as_object()) else {
+        return Ok(None);
+    };
+    let mut decoded = None;
+    for (key, value) in map {
+        let Some(text) = value.as_str().map(str::trim) else {
+            continue;
+        };
+        let inner = match (text.chars().next(), text.chars().last()) {
+            (Some('{'), Some('}')) | (Some('['), Some(']')) => text[1..].trim_start(),
+            _ => continue,
+        };
+        if PLAIN_TEXT_KEYS.contains(&norm_key(key).as_str()) {
+            continue;
+        }
+        match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(value) => {
+                decoded.get_or_insert_with(|| map.clone())[key] = value;
+            }
+            // Other text in brackets, such as `[draft] notes`, `[0-9]` or a CSS selector, is fine.
+            Err(_)
+                if inner.starts_with('"')
+                    || (text.starts_with('[')
+                        && text.contains('"')
+                        && (inner.starts_with(['{', '[', '-'])
+                            || inner.starts_with(|c: char| c.is_ascii_digit())
+                            || ["NaN", "Infinity", "null", "true", "false"]
+                                .iter()
+                                .any(|word| inner.starts_with(word)))) =>
+            {
+                return Err(format!("The JSON text in '{key}' could not be verified"));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(decoded.map(serde_json::Value::Object))
 }
 
 pub fn extract_all_path_arguments(call: &ToolCallParams, custom_keys: &[String]) -> Vec<String> {
@@ -379,7 +580,8 @@ pub fn extract_all_path_arguments_ignoring(
 ) -> Vec<String> {
     let mut paths = Vec::new();
     if let Some(args) = &call.arguments {
-        extract_paths_with_ignored_keys(args, &mut paths, custom_keys, ignore_keys);
+        let as_written = !super::git::is_git_tool(&call.name);
+        extract_paths_with_ignored_keys(args, &mut paths, custom_keys, ignore_keys, as_written);
     }
     paths
 }
@@ -389,7 +591,7 @@ pub(super) fn find_args_in_value(val: &serde_json::Value) -> Option<String> {
     match val {
         serde_json::Value::Object(map) => {
             for (k, v) in map {
-                let k_norm = k.to_lowercase().replace(['_', '-'], "");
+                let k_norm = norm_key(k);
                 if arg_keys.iter().any(|&ak| ak == k_norm) {
                     if let Some(s) = v.as_str() {
                         return Some(s.to_string());

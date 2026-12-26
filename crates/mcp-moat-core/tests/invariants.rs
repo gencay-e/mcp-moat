@@ -1011,6 +1011,7 @@ fn table(preset: &str) -> Vec<Row> {
                 "ask",
             ),
             row("drop_table", json!({"table_name": "t"}), "ask"),
+            row("append_insight", json!({"insight": "x"}), "ask"),
             row(
                 "read_query",
                 json!({"query": "SELECT 1", "database": jp("x.db")}),
@@ -1720,6 +1721,26 @@ fn postgres_and_playwright_presets_preserve_authorization_and_jail() {
         ))),
         "snapshot output requires approval"
     );
+    // `target` names a page element, also when it looks like a path.
+    for target in ["e2", "//button", "/html/body/a"] {
+        assert!(is_ask(&browser.evaluate_tool_call(&call(
+            "browser_click",
+            json!({"target": target})
+        ))));
+    }
+    for tool in ["browser_find", "browser_console_messages"] {
+        assert!(is_allow(
+            &browser.evaluate_tool_call(&call(tool, json!({})))
+        ));
+        assert!(is_ask(&browser.evaluate_tool_call(&call(
+            tool,
+            json!({"filename":jp("out.md")})
+        ))));
+        assert!(is_block(&browser.evaluate_tool_call(&call(
+            tool,
+            json!({"filename":"../../out.md"})
+        ))));
+    }
     for engine in [&postgres, &browser] {
         assert!(
             is_block(&engine.evaluate_tool_call(&call(
@@ -1774,4 +1795,277 @@ fn decision_matrix_policy_equals_documented_rule() {
     // the matrix covers all three decisions
     let kinds: std::collections::HashSet<_> = cases.iter().map(common::expected).collect();
     assert_eq!(kinds.len(), 3);
+}
+
+// ---------------------------------------------------------------------------
+// JSON text in an argument: the official Python SDK turns it into an object or a list
+// ---------------------------------------------------------------------------
+
+#[test]
+fn json_text_in_an_argument_is_checked_like_the_object() {
+    let e = preset_engine("filesystem");
+    let outside = if cfg!(windows) {
+        "C:/Windows/win.ini"
+    } else {
+        "/etc/passwd"
+    };
+    let text = |value: Value| Value::String(value.to_string());
+    for argument in [
+        json!({"path": outside}),
+        json!([{"path": outside}]),
+        json!({"deep": [{"file_path": outside}]}),
+    ] {
+        for padded in [argument.to_string(), format!(" \n{argument}\t")] {
+            let d = e.evaluate_tool_call(&call(
+                "read_file",
+                json!({"path": jp("a.txt"), "request": padded}),
+            ));
+            assert!(is_block(&d), "{padded}: {d:?}");
+        }
+    }
+    let protected =
+        json!({"path": jp("a.txt"), "request": text(json!({"path": jp(".git/config")}))});
+    match e.evaluate_tool_call(&call("write_file", protected)) {
+        Decision::AskOperator { action_summary, .. } => {
+            assert!(action_summary.contains(".git"), "{action_summary}")
+        }
+        d => panic!("{d:?}"),
+    }
+    let mut config = base_config();
+    config.always_allow_tools.push("run_task".into());
+    let e = PolicyEngine::new(config).unwrap();
+    let run = |cmd: &str| {
+        e.evaluate_tool_call(&call(
+            "run_task",
+            json!({"request": text(json!({"command": cmd}))}),
+        ))
+    };
+    assert!(is_block(&run("rm -rf /")));
+    assert!(is_ask(&run("ls")));
+    let prompt = call("review", json!({"request": text(json!({"path": outside}))}));
+    assert!(is_block(&e.evaluate_prompt_get(&prompt)));
+
+    // Python reads these, moat cannot: refused instead of passed on unchecked.
+    let nested = "[".repeat(200) + &"]".repeat(200);
+    for request in [
+        format!(r#"{{"path": "{outside}", "n": NaN}}"#),
+        format!(r#"[NaN, {{"path": "{outside}"}}]"#),
+        format!(r#"{{"path": "{outside}", "n": "\ud800"}}"#),
+        format!(r#"{{"path": "{outside}", "n": 1e999}}"#),
+        format!(r#"{{"path": "{outside}", "n": {nested}}}"#),
+        format!(r#"[{nested}, {{"path": "{outside}"}}]"#),
+    ] {
+        let d = e.evaluate_tool_call(&call("run_task", json!({"request": request})));
+        assert!(is_block(&d), "{request}: {d:?}");
+    }
+}
+
+#[test]
+fn ordinary_text_in_brackets_is_still_allowed() {
+    let e = preset_engine("filesystem");
+    let config = json!({"path": "/etc/passwd", "files": ["/etc/hosts"], "command": "rm -rf /"});
+    for content in [config.to_string(), "{\"a\": NaN}".into(), "[\"x\"".into()] {
+        let d = e.evaluate_tool_call(&call(
+            "write_file",
+            json!({"path": jp("package.json"), "content": content}),
+        ));
+        assert!(is_allow(&d), "{content}: {d:?}");
+    }
+    let edits = json!([{"oldText": "a", "newText": "b"}]).to_string();
+    let d = e.evaluate_tool_call(&call(
+        "edit_file",
+        json!({"path": jp("a.txt"), "edits": edits}),
+    ));
+    assert!(is_allow(&d), "{d:?}");
+
+    let mut config = base_config();
+    config.always_allow_tools.push("lookup".into());
+    let e = PolicyEngine::new(config).unwrap();
+    for value in [
+        "[draft] call \"me\"]",
+        "[data-testid=\"submit\"]",
+        "[name=\"q\"]",
+        "[0-9]",
+        "[2026-12-23]",
+        "{{ template }}",
+        "{ x => x }",
+        "[]",
+        "{}",
+        "[1, 2]",
+        r#"{"name": "x", "limit": 5}"#,
+        r#"["a", "b"]"#,
+    ] {
+        let d = e.evaluate_tool_call(&call("lookup", json!({"value": value})));
+        assert!(is_allow(&d), "{value}: {d:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A base directory (`cwd`, `repo_path`) that the server does not know
+// ---------------------------------------------------------------------------
+
+/// server-filesystem ignores an extra `cwd` and opens the path as written. Relative paths start
+/// in the folder of this crate here.
+#[test]
+fn an_extra_base_directory_does_not_hide_the_path_as_written() {
+    let here = std::env::current_dir().unwrap();
+    let mut config = preset_config("filesystem");
+    config.allowed_paths = vec![here.clone()];
+    config.audit_log = Some(here.join("tests/log/audit.jsonl"));
+    config.protected_files.push(here.join("Cargo.toml"));
+    config.blocked_files.push("lib.rs".into());
+    let e = PolicyEngine::new(config).unwrap();
+    for base in ["", "cwd", "repo_path", "working_dir"] {
+        let decide = |tool: &str, mut args: Value| {
+            if !base.is_empty() {
+                args[base] = json!("src/policy");
+            }
+            e.evaluate_tool_call(&call(tool, args))
+        };
+        let log = json!({"source": "tests", "destination": "new-folder"});
+        assert!(is_ask(&decide("move_file", log)), "{base}");
+        for name in ["Cargo.toml", ".env"] {
+            let d = decide("write_file", json!({"path": name, "content": "x"}));
+            assert!(is_ask(&d), "{name} {base}: {d:?}");
+        }
+        assert!(is_block(&decide(
+            "read_file",
+            json!({"path": "src/lib.rs"})
+        )));
+        let list = json!({"paths": ["README.md", "src/lib.rs"]});
+        assert!(is_block(&decide("read_multiple_files", list)), "{base}");
+        let d = decide("write_file", json!({"path": "new.txt", "content": "x"}));
+        assert!(is_allow(&d), "{base}: {d:?}");
+    }
+}
+
+/// mcp-server-commands 0.8 takes the program and its arguments as `argv`; its older versions ran
+/// the `command` of a prompt.
+#[test]
+fn a_command_is_recognized_in_argv_and_in_a_prompt() {
+    let mut config = base_config();
+    config.always_allow_tools.push("run_process".into());
+    config.blocked_commands.push("touch forbidden".into());
+    let e = PolicyEngine::new(config).unwrap();
+    for (args, blocked) in [
+        (json!({"argv": ["bash", "-c", "touch forbidden"]}), true),
+        (json!({"argv": ["touch", "forbidden"]}), true),
+        (json!({"argv": ["head", "-1", "/etc/passwd"]}), false),
+        (json!({"commands": ["ls"]}), false),
+        (json!({"cmdline": "ls"}), false),
+        (json!({"cmdString": "touch forbidden"}), true),
+        (json!({"shell_command": "touch forbidden"}), true),
+        (json!({"runCmd": "ls"}), false),
+        (json!({"executable": "/bin/ls"}), false),
+    ] {
+        let d = e.evaluate_tool_call(&call("run_process", args.clone()));
+        assert!(
+            if blocked { is_block(&d) } else { is_ask(&d) },
+            "{args}: {d:?}"
+        );
+    }
+    for (args, blocked) in [
+        (json!({"command": "head -1 /etc/passwd"}), true),
+        (json!({"argv": ["id"]}), true),
+        (json!({"command": ""}), false),
+        (
+            json!({"code": "fn main() {}", "line": "42", "input": "text"}),
+            false,
+        ),
+    ] {
+        let d = e.evaluate_prompt_get(&call("run_command", args.clone()));
+        assert_eq!(is_block(&d), blocked, "{args}: {d:?}");
+    }
+}
+
+/// A git tool uses one of the folders in the call: a second one must not hide the first.
+#[test]
+fn every_base_directory_of_a_git_tool_is_checked() {
+    let e = preset_engine("git");
+    for (args, blocked) in [
+        (
+            json!({"repo_path": jp(""), "files": ["../../outside.txt"]}),
+            true,
+        ),
+        (
+            json!({"repo_path": jp(""), "cwd": jp("sub"), "files": ["a.txt"]}),
+            false,
+        ),
+    ] {
+        let d = e.evaluate_tool_call(&call("git_add", args.clone()));
+        assert_eq!(is_block(&d), blocked, "{args}: {d:?}");
+    }
+    let paths = e.extract_all_path_arguments(&call(
+        "git_add",
+        json!({"cwd": "/a", "repo_path": "/b", "files": ["x", "/abs"]}),
+    ));
+    for wanted in ["/a", "/b", "/a/x", "/b/x", "/abs"] {
+        assert!(paths.iter().any(|p| p == wanted), "{wanted}: {paths:?}");
+    }
+    assert!(!paths.iter().any(|p| p == "x"), "{paths:?}");
+
+    let mut many = json!({"files": vec!["a.txt"; 2000]});
+    for n in 0..2000 {
+        many["cwd".to_string() + &"_".repeat(n)] = json!(jp(""));
+    }
+    let start = std::time::Instant::now();
+    assert!(is_block(&e.evaluate_tool_call(&call("git_add", many))));
+    assert!(start.elapsed().as_secs() < 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_protected_name_counts_also_if_it_is_a_link() {
+    let dir = jail().join("linked-names");
+    std::fs::create_dir_all(dir.join("tasks")).unwrap();
+    std::fs::write(dir.join("shared"), "A=1").unwrap();
+    for (target, link) in [("shared", ".env"), ("tasks", ".vscode")] {
+        let _ = std::fs::remove_file(dir.join(link));
+        std::os::unix::fs::symlink(target, dir.join(link)).unwrap();
+    }
+    let e = preset_engine("filesystem");
+    for (name, asks) in [
+        (".env", true),
+        (".vscode/tasks.json", true),
+        ("shared", false),
+    ] {
+        let path = dir.join(name);
+        let d = e.evaluate_tool_call(&call(
+            "write_file",
+            json!({"path": path.to_str().unwrap(), "content": "x"}),
+        ));
+        assert_eq!(is_ask(&d), asks, "{name}: {d:?}");
+    }
+}
+
+/// Even a lookup of a network path connects to that server, so moat decides by the text alone.
+#[cfg(windows)]
+#[test]
+fn a_network_path_is_decided_without_the_file_system() {
+    let mut config = preset_config("filesystem");
+    config.always_allow_tools.push("lookup".into());
+    let e = PolicyEngine::new(config).unwrap();
+    let start = std::time::Instant::now();
+    for path in [
+        r"\\moat-test.invalid\share\x.txt",
+        "//moat-test.invalid/share/x.txt",
+        r"/\moat-test.invalid\share\x.txt",
+        r"\/moat-test.invalid/share/x.txt",
+        "///Windows/win.ini",
+    ] {
+        for (key, blocked) in [("document", true), ("message", false), ("path", true)] {
+            let d = e.evaluate_tool_call(&call("lookup", json!({key: path})));
+            assert_eq!(is_block(&d), blocked, "{key} {path}: {d:?}");
+        }
+    }
+    for text in [
+        "// a comment",
+        "/// a comment",
+        "//button",
+        "//button[@id='x']",
+    ] {
+        let d = e.evaluate_tool_call(&call("lookup", json!({"value": text})));
+        assert!(!is_block(&d), "{text}: {d:?}");
+    }
+    assert!(start.elapsed().as_secs() < 5);
 }

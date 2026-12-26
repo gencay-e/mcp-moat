@@ -17,6 +17,18 @@ pub(super) type AuditLogger = Arc<
         + Sync,
 >;
 
+fn ends_without_newline(path: &std::path::Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let last_byte = || -> std::io::Result<u8> {
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        Ok(last[0])
+    };
+    last_byte().is_ok_and(|last| last != b'\n')
+}
+
 pub(super) fn logger(
     audit_path: Option<PathBuf>,
     audit_key: Option<std::ffi::OsString>,
@@ -141,8 +153,14 @@ pub(super) fn logger(
                     return false;
                 }
             };
+            // A full disk or a crash can leave half a record. It keeps its own line.
+            let start = if ends_without_newline(&path) {
+                "\n"
+            } else {
+                ""
+            };
             if let Err(e) =
-                std::io::Write::write_all(&mut file, format!("{}\n", json_line).as_bytes())
+                std::io::Write::write_all(&mut file, format!("{start}{json_line}\n").as_bytes())
             {
                 error!("Audit log write failed: {}", e);
                 audit_failed_for_logger.store(true, Ordering::Release);
@@ -156,4 +174,18 @@ pub(super) fn logger(
             true
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn finds_half_a_record_at_the_end() {
+        let path = std::env::temp_dir().join(format!("moat-half-record-{}", std::process::id()));
+        assert!(!super::ends_without_newline(&path));
+        for (content, expected) in [("", false), ("{}\n", false), ("{}\n{\"a", true)] {
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(super::ends_without_newline(&path), expected, "{content}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 }

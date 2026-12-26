@@ -13,7 +13,17 @@
 use super::*;
 
 pub(super) fn is_git_tool(tool_name: &str) -> bool {
-    tool_name.to_ascii_lowercase().starts_with("git")
+    // Not the tools of a GitHub, GitLab or Gitea server: their paths are not on this machine.
+    let name = tool_name.to_ascii_lowercase();
+    name.starts_with("git")
+        && !["github", "gitlab", "gitea"]
+            .iter()
+            .any(|service| name.starts_with(service))
+}
+
+/// Some versions of mcp-server-git replace `$NAME`, `${NAME}` and `%NAME%` in the repository.
+pub(super) fn has_variable(raw: &str) -> bool {
+    raw.contains('$') || raw.matches('%').count() > 1
 }
 
 /// True if `raw` names the repository a git tool works in: `repo_path`, `cwd` and so on, or `path`
@@ -28,9 +38,7 @@ pub(super) fn is_repository_argument(call: &ToolCallParams, raw: &str) -> bool {
     };
     let names = |wanted: &[&str]| -> Vec<&str> {
         args.iter()
-            .filter(|(key, _)| {
-                wanted.contains(&key.to_lowercase().replace(['_', '-'], "").as_str())
-            })
+            .filter(|(key, _)| wanted.contains(&norm_key(key).as_str()))
             .filter_map(|(_, value)| value.as_str())
             .collect()
     };

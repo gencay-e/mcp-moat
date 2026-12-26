@@ -38,7 +38,7 @@ pub struct Explanation {
     pub decision: Decision,
     /// Stable rule id: `hidden_tool`, `invalid_arguments`, `path_jail`, `file_tool_without_path`,
     /// `read_only`, `unknown_tool`, `blocked_command`, `command_needs_approval`, `protected_file`,
-    /// `write_needs_approval`, `resource_uri` or `allowed`.
+    /// `write_needs_approval`, `git_directory`, `masked_secret`, `resource_uri` or `allowed`.
     pub rule: &'static str,
     pub checked_paths: Vec<CheckedPath>,
     pub command: Option<String>,
@@ -95,6 +95,32 @@ impl PolicyEngine {
             }
         }
 
+        // Entries that never match would leave a gap without a message.
+        for name in &config.protected_files {
+            if name.to_string_lossy().contains('*') && !name.exists() {
+                return Err(MoatError::PolicyViolation(format!(
+                    "Invalid entry in protected_files '{}': '*' is no wildcard here; name each file, or use blocked_files",
+                    name.display()
+                )));
+            }
+        }
+        for (list, names) in [
+            ("custom_modifying_tools", &config.custom_modifying_tools),
+            ("hidden_tools", &config.hidden_tools),
+            ("always_allow_tools", &config.always_allow_tools),
+            (
+                "custom_always_allow_tools",
+                &config.custom_always_allow_tools,
+            ),
+            ("non_file_tools", &config.non_file_tools),
+        ] {
+            if let Some(name) = names.iter().find(|n| n.trim() != *n || n.contains('*')) {
+                return Err(MoatError::PolicyViolation(format!(
+                    "Invalid entry in {list} '{name}': give the exact tool name, without blanks around it and without '*'"
+                )));
+            }
+        }
+
         Ok(Self {
             config,
             canonical_allowed_roots,
@@ -117,7 +143,7 @@ impl PolicyEngine {
             .any(|t| t.eq_ignore_ascii_case(tool_name))
     }
 
-    pub(super) fn is_non_file_tool(&self, tool_name: &str) -> bool {
+    pub fn is_non_file_tool(&self, tool_name: &str) -> bool {
         is_builtin_pathless_tool(tool_name)
             || self
                 .config
@@ -141,6 +167,18 @@ impl PolicyEngine {
     }
 
     pub fn extract_all_path_arguments(&self, call: &ToolCallParams) -> Vec<String> {
+        let mut paths = self.extract_paths(call);
+        if let Some(decoded) = with_decoded_json(call) {
+            for path in self.extract_paths(&decoded) {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+        paths
+    }
+
+    fn extract_paths(&self, call: &ToolCallParams) -> Vec<String> {
         // Global ignore keys (operator decision in moat.toml) plus the keys of a preset, which
         // apply only to the tools of that preset.
         let mut ignore = self.config.ignore_path_keys.clone();
@@ -152,10 +190,11 @@ impl PolicyEngine {
 
         // moat knows the argument names of the standard and preset tools. Any other tool may take
         // a path under a name moat does not know (`document`, `image`), so there a value that
-        // clearly is a path is checked too.
+        // clearly is a path is checked too. Other servers have tools with these four names as well.
+        let common_name = ["fetch", "grep", "http_get", "query"].contains(&call.name.as_str());
         if !is_standard_file_tool(&call.name)
             && !self.is_non_file_tool(&call.name)
-            && !PolicyConfig::is_builtin_preset_tool(&call.name)
+            && (!PolicyConfig::is_builtin_preset_tool(&call.name) || common_name)
         {
             if let Some(args) = &call.arguments {
                 ignore.extend(self.config.custom_command_keys.iter().cloned());
@@ -166,7 +205,34 @@ impl PolicyEngine {
     }
 
     pub fn extract_command_argument(&self, call: &ToolCallParams) -> Option<String> {
-        extract_command_argument(call, &self.config.custom_command_keys)
+        let commands = self.commands(call);
+        (!commands.is_empty()).then(|| commands.join("\n"))
+    }
+
+    /// Every command of the call, also in arguments that are JSON text.
+    fn commands(&self, call: &ToolCallParams) -> Vec<String> {
+        let custom_keys = &self.config.custom_command_keys;
+        let mut commands = all_commands(call, custom_keys);
+        if let Some(decoded) = with_decoded_json(call) {
+            let decoded = all_commands(&decoded, custom_keys);
+            if decoded != commands {
+                commands.extend(decoded);
+            }
+        }
+        commands
+    }
+
+    /// Playwright read tools that write their result to a file if they get a `filename`.
+    pub fn is_browser_output_tool(tool_name: &str) -> bool {
+        [
+            "browser_snapshot",
+            "browser_find",
+            "browser_console_messages",
+            "browser_network_requests",
+            "browser_network_request",
+        ]
+        .iter()
+        .any(|name| tool_name.eq_ignore_ascii_case(name))
     }
 
     pub fn evaluate_resource_read(&self, uri: &str) -> Decision {
@@ -187,7 +253,13 @@ impl PolicyEngine {
         let path = match parse_file_uri_to_path(uri) {
             Ok(p) => p,
             Err(e) => {
-                let reason = e.to_string();
+                let is_file = uri.trim().to_ascii_lowercase().starts_with("file:");
+                let hint = if is_file {
+                    ""
+                } else {
+                    ". moat serves only file:// resources"
+                };
+                let reason = format!("{e}{hint}");
                 return explanation(
                     Decision::Block(reason.clone()),
                     "resource_uri",
@@ -212,11 +284,37 @@ impl PolicyEngine {
 
     /// `prompts/get`: a server can read files to build a prompt, so its path arguments have to be
     /// in the jail, and a folder must not use a git directory with another name than `.git`.
+    /// Some servers run a command for a prompt. There is no approval for prompts, so a command
+    /// argument is blocked. `code` or `line` in a prompt are ordinary text.
     pub fn evaluate_prompt_get(&self, prompt: &ToolCallParams) -> Decision {
         if prompt.arguments.as_ref().is_some_and(|a| !a.is_object()) {
             return Decision::Block("'arguments' of a prompt must be a JSON object".to_string());
         }
-        for raw in self.extract_all_path_arguments(prompt) {
+        if let Err(reason) = decode_json_strings(prompt.arguments.as_ref()) {
+            return Decision::Block(reason);
+        }
+        let arguments = prompt.arguments.iter().filter_map(|args| args.as_object());
+        for (key, value) in arguments.flatten() {
+            let name = norm_key(key);
+            let custom = &self.config.custom_command_keys;
+            if (is_command_key(&name) || custom.iter().any(|custom| norm_key(custom) == name))
+                && command_text(value, custom).is_some()
+            {
+                return Decision::Block(format!(
+                    "The prompt has a command argument ('{key}'); a server could run it without approval"
+                ));
+            }
+        }
+        let mut prompt = prompt.clone();
+        let is_git = is_git_tool(&prompt.name);
+        if let Some(args) = prompt.arguments.as_mut().filter(|_| is_git) {
+            // A commit or branch such as `HEAD~1`, as in the tools of the git preset
+            args.as_object_mut().map(|args| args.remove("target"));
+        }
+        for raw in self.extract_all_path_arguments(&prompt) {
+            if is_git && git::has_variable(&raw) {
+                return Decision::Block(format!("The repository '{raw}' contains a variable"));
+            }
             match self.validate_path_secure(&raw) {
                 Ok(path) if path.is_dir() => {
                     if let Some(reason) = self.git_directory_reason(&path, &raw) {
@@ -302,6 +400,10 @@ impl PolicyEngine {
             }
         }
 
+        if let Err(reason) = decode_json_strings(call.arguments.as_ref()) {
+            finish!("invalid_arguments", Decision::Block(reason));
+        }
+
         // 2. Extract and validate ALL target paths (single paths, arrays, source/destination)
         // before anything else is decided. Fail-closed: if ANY path is invalid or out-of-jail,
         // block immediately. This prevents multi-path short-circuit bypasses (valid source +
@@ -334,6 +436,13 @@ impl PolicyEngine {
         if is_git {
             // A repository moved there after this check would not have been checked.
             for (path, raw) in &resolved_paths {
+                // Some versions of mcp-server-git replace variables in this argument.
+                if git::has_variable(raw) && is_repository_argument(call, raw) {
+                    finish!(
+                        "git_directory",
+                        Decision::Block(format!("The repository '{raw}' contains a variable"))
+                    );
+                }
                 if !path.exists() && is_repository_argument(call, raw) {
                     finish!(
                         "git_directory",
@@ -361,9 +470,9 @@ impl PolicyEngine {
         }
 
         // 4. Dangerous write actions in read-only mode
-        // A browser snapshot can optionally write a file. Its path has already passed the jail.
+        // A browser read tool can optionally write a file. Its path has already passed the jail.
         let snapshot_output =
-            tool_name.eq_ignore_ascii_case("browser_snapshot") && !extracted_paths.is_empty();
+            Self::is_browser_output_tool(tool_name) && !extracted_paths.is_empty();
         let is_write = self.is_modifying_tool(tool_name) || snapshot_output;
         if is_write && self.config.read_only {
             finish!(
@@ -410,9 +519,11 @@ impl PolicyEngine {
         }
 
         // 6. Command arguments: a blocked command is always a block.
-        let command = self.extract_command_argument(call);
+        let commands = self.commands(call);
+        let command = (!commands.is_empty()).then(|| commands.join("\n"));
         out.command = command.clone();
-        if let Some(cmd_str) = &command {
+        // One by one: a quote in one command must not hide the next one.
+        for cmd_str in &commands {
             for blocked in &self.config.blocked_commands {
                 if command_matches_blocked(cmd_str, blocked) {
                     finish!(
@@ -461,11 +572,36 @@ impl PolicyEngine {
             );
         }
 
+        // moat cannot tell whether a listed tool with another name writes (`insert_contents`), so it
+        // asks for protected files.
+        if !is_write && !is_git && !reads_by_name(tool_name) {
+            for (resolved_path, raw_str) in &resolved_paths {
+                if self.is_protected_file(resolved_path)
+                    || is_protected_system_file(Path::new(raw_str))
+                {
+                    finish!(
+                        "protected_file",
+                        Decision::AskOperator {
+                            tool_name: tool_name.to_string(),
+                            target_path: Some(resolved_path.clone()),
+                            action_summary: format!(
+                                "Possible modification of protected configuration/hook: {}. Call: {}",
+                                raw_str,
+                                summarize_call(call)
+                            ),
+                        }
+                    );
+                }
+            }
+        }
+
         if is_write {
             for (resolved_path, raw_str) in &resolved_paths {
                 // The folder a git tool works in is not what it modifies.
                 let is_git_folder = is_git && resolved_path.is_dir();
+                // The name as written counts too: `.env` can be a link to a file with another name.
                 if self.is_protected_file(resolved_path)
+                    || is_protected_system_file(Path::new(raw_str))
                     || (!is_git_folder && self.contains_protected_target(resolved_path))
                     || (!is_git && self.is_git_directory_write(resolved_path, tool_name))
                 {
@@ -475,8 +611,9 @@ impl PolicyEngine {
                             tool_name: tool_name.to_string(),
                             target_path: Some(resolved_path.clone()),
                             action_summary: format!(
-                                "Attempted modification of protected configuration/hook: {}",
-                                raw_str
+                                "Attempted modification of protected configuration/hook: {}. Call: {}",
+                                raw_str,
+                                summarize_call(call)
                             ),
                         }
                     );
@@ -500,10 +637,40 @@ impl PolicyEngine {
     }
 }
 
+/// The call as a server sees it that decodes JSON text in its arguments.
+fn with_decoded_json(call: &ToolCallParams) -> Option<ToolCallParams> {
+    let arguments = decode_json_strings(call.arguments.as_ref()).ok()??;
+    Some(ToolCallParams {
+        arguments: Some(arguments),
+        ..call.clone()
+    })
+}
+
+/// The call as shown to the operator. The files come first: long content could push them out of view.
 fn summarize_call(call: &ToolCallParams) -> String {
     if let Some(args) = &call.arguments {
+        let mut paths = Vec::new();
+        let as_written = !is_git_tool(&call.name);
+        extract_paths_with_ignored_keys(args, &mut paths, &[], &[], as_written);
+        if let Ok(Some(decoded)) = decode_json_strings(call.arguments.as_ref()) {
+            let shown = std::mem::take(&mut paths);
+            extract_paths_with_ignored_keys(&decoded, &mut paths, &[], &[], as_written);
+            // Files in JSON text first: they are the harder ones to see in the call below.
+            paths.retain(|path| !shown.contains(path));
+            paths.extend(shown);
+        }
+        paths.retain(|path| !path.is_empty());
+        let more = paths.len().saturating_sub(5);
+        paths.truncate(5);
+        let mut files = paths.join(", ");
+        if more > 0 {
+            files.push_str(&format!(" and {more} more"));
+        }
+        if !files.is_empty() {
+            files = format!(" [{files}] ");
+        }
         format!(
-            "{}({})",
+            "{}{files}({})",
             call.name,
             serde_json::to_string(args).unwrap_or_default()
         )

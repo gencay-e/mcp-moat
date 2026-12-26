@@ -1,21 +1,84 @@
 # Changelog
 
-## 0.6.1 (2026-12-23)
+## 0.7.0 (2026-12-26)
 
-Security release. Update if you use mcp-moat with cloned projects, with a Python server such as mcp-server-git, or with protected or blocked names that have a space or an accent.
+Security release. Everyone should update, above all if you work with cloned projects or approve calls at the prompt.
+
+### Breaking
+
+* `wrap` and `codegen` no longer load `./moat.toml` by themselves. If the file is there, give `--config moat.toml` to use it or `--no-config` to ignore it; without either, moat does not start.
 
 ### Security
 
+* A cloned project could turn moat off with its own `moat.toml` (`monitor_mode = true`), because `wrap` loaded it from the current directory. moat now also prints the policy file in use and a warning in monitor mode.
+* The prompt for a protected file shows the whole call. It showed only the path and a diff made from the argument `content`, which `edit_file` ignores: an agent could show a harmless diff and write something else. The diff is now shown for `write_file` only, and the prompt says when it cannot be made.
+* What was typed before a prompt appears no longer answers it. A second `y` could approve the next call unseen.
+* The prompt replaces invisible and direction-changing characters, and shortens long calls in the middle with a visible note.
+* Output of the server no longer reaches the terminal while a prompt is open, and it has no colors or control characters. A server that logs text of the agent, such as an SQL error, could cover the prompt with an invented one.
+* An extra `cwd` or `repo_path` in a call made moat check another file than the server opened. server-filesystem ignores such an argument, so `move_file {"source": ".moat", "cwd": "sub"}` moved the audit log away without a question. A relative path is now also checked as it is written. If moat does not start inside an allowed folder, a tool that does use `cwd` therefore needs absolute paths.
+* Commands in `argv`, `commands`, `cmdString`, `executable` and in every argument that ends in `command` or `cmd` are recognized. mcp-server-commands 0.8 uses `argv`, so `blocked_commands` did not see them, and with the tool in `always_allow_tools` they ran without a question.
+* Every command of a call is checked, also in lists and objects (`"commands": [["ls"], ["rm", "-rf", "/"]]`). `blocked_commands` saw only the first one, and a command inside another list or object was forwarded without a prompt.
+* An empty command asks as well, and `shell` next to a command is checked. desktop-commander starts the program in `shell` even if `command` is empty.
+* The settings of more agents are protected: Crush, Aider, Amazon Q, Cline rules and hooks, Trae, Junie, Factory, Amp and Augment.
+* Protected and blocked names are recognized in the other spellings that macOS takes for the same file (`.mcp.jſon`, `.gitconﬁg`).
+* If a client starts moat in the background of the terminal, a call that needs approval is denied. moat was stopped by the system there and no longer answered.
+* A tool in `always_allow_tools` whose name does not say whether it reads or writes, such as `insert_contents`, asks before it touches a protected file.
+* `dst` counts as a path argument.
+* An argument name with the letter `ſ` (`ſource`) counts like the one with `s`. Servers written in Go read both as the same argument, so a path could get around the allowed folders.
+* Messages with a key such as `Method` or `Arguments` are rejected. Older Go servers do not distinguish upper and lower case and saw another call than the one that was checked.
+* Half an emoji in the output of a server, which JavaScript writes when it cuts a text, no longer turns off a part of the masking.
+* Unknown arguments of `grep` are checked for paths.
+* moat finds paths in more places of tools that you allow yourself: in the names of an object (`"files": {"/etc/x": ...}`), with a line break before `/../`, and with a space at the end of the name, which can be a link to another file.
+* Git tools: a second argument for the repository and a variable in its name (`$HOME/x`, which older versions of mcp-server-git replace) got around the check of the repository.
+* `completion/complete` is checked like the prompt or resource it belongs to. Names of files in a folder outside could be listed.
+* A path behind `http://` (`http://x/../../../file`), which some servers join with a folder, is checked in tools that you allow yourself. So are the arguments of your own tools with the names `fetch`, `query` and `http_get`.
+* Passwords in escaped quotes are masked, for example in notebook files, and so is `os.environ["DB_PASSWORD"] = "..."`.
+* `prompts/get` with a command argument is blocked. Versions of mcp-server-commands before 0.7 ran it, past every rule.
+* Windows: moat looked up a network path (`\\server\share\x`) in a text argument or in an argument it does not know before it rejected or ignored it. That lookup alone connects to the server and can send the login of the user.
+* A protected name counts also if it is a link: writing `.env` was allowed without approval if `.env` was a link to a file with another name.
+* moat checks JSON text in an argument (`"request": "{\"path\": ...}"`) like the object itself. The official Python SDK turns such text into the object, so its path and command got around every rule.
 * A carriage return between two parts of a message no longer hides a second message. Python servers read it as a new line, so a client that controls the raw bytes could send calls that were not checked or logged. Clients that use a JSON library do not produce such messages.
 * Compare names as server-filesystem does: another Unicode space (`my\u00a0notes.md`) or a decomposed accent named the same file for the server, but a new file for moat. That got around `blocked_files`, `protected_files` and the protection of the audit log for names with a space or an accent. A cloned project could also contain a symlink with such a name to `.git/config` or `.mcp.json`, which an agent then changed without approval.
+* `resources/read` rejects a `file://` address with `?`, `#`, `\` or a control character. A server drops these, so `.env?x` got around `blocked_files` and, if the server may see more than moat allows, around `--allow`.
+* `git_add` with the file list as text (`"[\".env\"]"`) got around `blocked_files`.
+* Writes to `.npmrc`, `uv.toml`, `node_modules` and similar ask first. `npx` and `uvx` read them at the next start and could run other code outside of moat.
+* The prompt names the files first, repeats the action directly above the question and shortens long diffs. Padding could push the real action out of view and show an invented one.
+* "Always" for a protected file covers only the identical call, no longer every later write to that file. Exception as before: with `require_approval_on_write` it covers the tool and the file.
+* With `require_approval_on_write`, "always" for a write without a file, such as an SQL statement, no longer covers later calls. The agent could add a path that the server ignores, and the approval was bound to that path.
+* The server no longer gets the variables `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`, `SECRET_KEY`, `PGPASSWORD` and names ending in `_PAT`. If it needs one, list it in `pass_env`.
+* moat rejects entries that never match and so left a gap: `*` in `protected_files`, and tool names with `*` or blanks around them.
 * `blocked_files` finds names that contain a percent code such as `a%20b.txt`.
 
 ### Fixed
 
+* moat stopped without an answer when a file, a call or the stderr of the server held a password that starts with or contains a character such as `ü` (`password=müller99`).
+* Images and other Base64 data are no longer damaged. The rule for AWS secret keys matched by chance inside the data (about one in seven images of 1 MB) and masked 40 characters. It also masked long paths below `node_modules/@aws-sdk`.
+* Tools of GitHub, GitLab and Gitea servers (`github_get_file_contents`) are no longer taken for local git tools and blocked.
+* A byte that is not UTF-8, for example an umlaut in the stderr of a Windows program, no longer ends the session or blocks the server. A stderr line over 16 MB does not either.
+* `--max-output-bytes` also cuts `structuredContent`, which holds the same text again.
+* `--max-output-bytes` also cuts the text of embedded resources.
+* A client that reads slowly gets the whole last answer when the server ends. moat cut it after half a second and still ended with code 0.
+* Clients that use protocol version 2026-07-28 (Python SDK 2, TypeScript client 2) see why a call was blocked. They reported an invalid answer.
+* Code of more than about 250 words in a command argument goes to the prompt. It was blocked as a destructive command.
+* Ordinary code such as `password = req.body.password`, and names such as `sk-toggleable__label-arrow`, are no longer masked.
+* `if password:` no longer masks the start of the next line.
+* If an answer is longer than 16 MB, the error has the id of the call. The client waited for the answer until its timeout.
+* Enter answers the prompt also in a terminal that a full-screen client has switched to raw mode.
+* The prompt no longer hangs if the file to write is a named pipe.
+* The prompt shows no diff if a `write_file` call names more than one path. It could show a file that the server does not write.
+* `moat check` accepts an `audit_log` in a folder that does not exist yet; `wrap` creates it. `moat audit tail` skips blank lines.
+* Find passwords in connection strings when the server escapes slashes (`:\/\/`).
+* Paging tokens such as `nextPageToken` (also `NEXT_TOKEN=`, `PAGE_TOKEN=`, `SYNC_TOKEN=`), token counts and lists named `keys` are no longer masked. An agent could not fetch the second page of a result.
+* The playwright preset no longer takes the page element in `target` for a file, which blocked clicks, and knows the tools `browser_find`, `browser_console_messages`, `browser_network_requests`, `browser_hover`, `browser_handle_dialog`, `browser_resize`, `browser_close` and `browser_run_code_unsafe` of current versions. Tools that write their result to a file ask first.
+* `moat explain` and `moat check` say when `monitor_mode` in the config turns blocking off. `explain` reported such calls as blocked.
+* After a full disk or a crash, the next session starts on a new line of the audit log. It continued the half-written record, and `moat audit verify` reported tampering for good.
+* Removed three unused dependencies.
+* At most 256 calls wait for approval at a time. More stopped all other traffic.
 * Block a write that contains `[MCP-MOAT`, the start of the placeholder `[MCP-MOAT-REDACTED-SECRET]` and of the note about cut output. An agent that read a file with a masked secret and wrote the whole file back replaced the secret by the placeholder.
 * The git preset allows the read tools `git_diff_summary` and `git_remote` of current mcp-server-git versions.
 * With the memory preset, `delete_observations` asks for approval like the other delete tools. It was always blocked.
 * `blocked_files` rejects entries with `?`, which never matched. Only `*` is a wildcard.
+* `moat audit query | head` and other closed pipes no longer end in a panic message.
 
 ## 0.6.0 (2026-12-23)
 

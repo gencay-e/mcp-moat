@@ -240,3 +240,25 @@ fn checkpoint_detects_deletion_truncation_replacement_and_wrong_keys() {
         Status::Incomplete
     );
 }
+
+#[test]
+fn an_interrupted_record_does_not_hide_the_deleted_end_of_another_session() {
+    let key = test_key("test-audit");
+    let first = session("s1", Some(&key), 3, true);
+    let second = session("s2", Some(&key), 3, true);
+    let third = session("s3", Some(&key), 2, true);
+    let half = &first[3][..40];
+    // s1 was really interrupted, the last two records of s2 are deleted
+    let text = format!(
+        "{}{half}\n{}{}",
+        log(&first[..3]),
+        log(&second[..2]),
+        log(&third)
+    );
+    let report = verify_audit_log_with_options(text.as_bytes(), Some(&key), true).unwrap();
+    assert_eq!(report.status, Status::Incomplete);
+    let message = report.error_message.unwrap();
+    assert!(message.contains("line 4"), "{message}");
+    assert!(message.contains("s1, s2"), "{message}");
+    assert!(!message.contains("s3"), "{message}");
+}

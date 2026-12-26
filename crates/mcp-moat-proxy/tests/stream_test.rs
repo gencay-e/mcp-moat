@@ -49,6 +49,45 @@ async fn pathless_write_with_command_requires_approval_each_time() {
     assert_eq!(proxy_task.await.unwrap().unwrap(), 0);
 }
 
+/// A tool without files ignores an added path. "Always" for one call must not cover the next one.
+#[tokio::test]
+async fn an_added_path_gives_no_lasting_approval_for_a_pathless_write() {
+    let mock_bin = common::mock_server_bin();
+    let (mut input, proxy_input) = tokio::io::duplex(4096);
+    let (proxy_output, output) = tokio::io::duplex(4096);
+    let mut config = PolicyConfig::default();
+    config.require_approval_on_write = true;
+    config.custom_modifying_tools.push("echo".into());
+    config.non_file_tools.push("echo".into());
+    let console = mcp_moat_tty::DirectConsole::with_io(std::io::Cursor::new(b"a\nn\n"), Vec::new());
+    let proxy = ProxyServer::with_console(PolicyEngine::new(config).unwrap(), Some(console));
+    let proxy_task = tokio::spawn(async move {
+        proxy
+            .wrap_and_run_streams(mock_bin, &[], proxy_input, proxy_output, tokio::io::sink())
+            .await
+    });
+    let mut output = FramedRead::new(output, LinesCodec::new());
+    for id in [1, 2] {
+        let call = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name":"echo", "arguments":{"message": format!("query {id}"), "path":"n.txt"}}
+        });
+        input
+            .write_all(format!("{call}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(5), output.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["result"]["isError"] == true, id == 2, "{response}");
+    }
+    drop(input);
+    assert_eq!(proxy_task.await.unwrap().unwrap(), 0);
+}
+
 #[tokio::test]
 async fn client_eof_records_cancelled_approval_before_sealing() {
     struct WaitingOperator {
@@ -1507,4 +1546,97 @@ async fn test_stream_token_optimization_compact_schemas_hidden_tools_and_output_
 
     drop(client_tx);
     let _ = proxy_handle.await;
+}
+
+/// Client and prompt often share a terminal: output of the server must not cover or imitate an
+/// open prompt. It arrives after the answer.
+#[tokio::test]
+async fn server_stderr_waits_while_a_prompt_is_open() {
+    struct Keys(std::sync::mpsc::Receiver<u8>);
+    impl std::io::Read for Keys {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.recv() {
+                Ok(key) => {
+                    buf[0] = key;
+                    Ok(1)
+                }
+                Err(_) => Ok(0),
+            }
+        }
+    }
+    struct Screen(tokio::sync::mpsc::UnboundedSender<String>);
+    impl std::io::Write for Screen {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.send(String::from_utf8_lossy(data).into_owned());
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (keys, key_rx) = std::sync::mpsc::channel();
+    let (screen_tx, mut screen) = tokio::sync::mpsc::unbounded_channel();
+    let console = mcp_moat_tty::DirectConsole::with_io(
+        std::io::BufReader::with_capacity(1, Keys(key_rx)),
+        Screen(screen_tx),
+    );
+
+    let (mut client_tx, proxy_rx) = tokio::io::duplex(256 * 1024);
+    let (proxy_tx, client_rx) = tokio::io::duplex(256 * 1024);
+    let (proxy_err_tx, mut client_err_rx) = tokio::io::duplex(256 * 1024);
+    let mut config = PolicyConfig::default();
+    config.always_allow_tools.push("echo".to_string());
+    config
+        .custom_modifying_tools
+        .push("deploy_site".to_string());
+    let proxy = ProxyServer::with_console(PolicyEngine::new(config).unwrap(), Some(console))
+        .with_io(proxy_rx, proxy_tx, proxy_err_tx);
+    let mock_bin = common::mock_server_bin();
+    let args = vec!["--stderr-on-call".to_string(), "500".to_string()];
+    let proxy_handle = tokio::spawn(async move { proxy.wrap_and_run(mock_bin, &args).await });
+    let mut out = FramedRead::new(client_rx, LinesCodec::new_with_max_length(1024 * 1024));
+
+    let call = |id: u32, tool: &str| {
+        let params = json!({"name": tool, "arguments": {"message": "x"}});
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}).to_string()
+            + "\n"
+    };
+    client_tx
+        .write_all(call(1, "deploy_site").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !screen.recv().await.unwrap().contains("Allow this") {}
+    })
+    .await
+    .expect("prompt opens");
+
+    client_tx
+        .write_all(call(2, "echo").as_bytes())
+        .await
+        .unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(10), out.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(answer.contains("\"id\":2"), "{answer}");
+    let mut buf = [0u8; 4096];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(700), client_err_rx.read(&mut buf))
+            .await
+            .is_err(),
+        "server output reached the terminal during the prompt"
+    );
+
+    for key in b"n\n" {
+        keys.send(*key).unwrap();
+    }
+    let read = tokio::time::timeout(Duration::from_secs(10), client_err_rx.read(&mut buf))
+        .await
+        .expect("held output arrives after the answer")
+        .unwrap();
+    assert!(read > 100);
+    drop(client_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(10), proxy_handle).await;
 }

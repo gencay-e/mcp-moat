@@ -11,95 +11,132 @@ pub(super) fn builtin_pwsh_regex() -> Result<regex::Regex> {
     })
 }
 
-pub(super) fn extract_command_from_value(
+/// An argument name in lower case and without `_` and `-`.
+pub(super) fn norm_key(key: &str) -> String {
+    crate::protocol::fold_key(key).replace(['_', '-'], "")
+}
+
+/// Is this argument (lower case, without `_` and `-`) a command to run? `shell_command` and
+/// `runCmd` are, `commandId` is not.
+pub(super) fn is_command_key(key: &str) -> bool {
+    key.ends_with("command")
+        || key.ends_with("cmd")
+        || [
+            "commands",
+            "cmds",
+            "cmdline",
+            "commandline",
+            "cmdstring",
+            "commandstring",
+            "argv",
+            "exec",
+        ]
+        .contains(&key)
+}
+
+/// Adds every command in `val`, each with its own arguments: one call can hold several, such as the
+/// steps of a batch. With `inside`, `val` belongs to a command argument. Then a list of strings is
+/// one command, and every text counts, whatever its name is.
+fn collect_commands(
     val: &serde_json::Value,
     custom_keys: &[String],
-) -> Option<String> {
+    inside: bool,
+    commands: &mut Vec<String>,
+) {
+    let is_container = |v: &serde_json::Value| v.is_object() || v.is_array();
     match val {
         serde_json::Value::Object(map) => {
-            let cmd_keys = ["command", "cmd", "commandline", "exec", "program", "line"];
-            let arg_keys = ["args", "arguments", "parameters", "params"];
-            let script_keys = ["script", "code", "input", "expression"];
-
-            let is_arg_key = |k_norm: &str| arg_keys.contains(&k_norm);
-            let is_script_key = |k_norm: &str| script_keys.contains(&k_norm);
-            let is_cmd_key = |k_norm: &str| {
-                !is_arg_key(k_norm)
-                    && !is_script_key(k_norm)
-                    && (cmd_keys.contains(&k_norm)
-                        || custom_keys
-                            .iter()
-                            .any(|ck| ck.to_lowercase().replace(['_', '-'], "") == k_norm))
+            let is_arg_key =
+                |key: &str| ["args", "arguments", "parameters", "params"].contains(&key);
+            let is_script_key =
+                |key: &str| ["script", "code", "input", "expression"].contains(&key);
+            let is_cmd_key = |key: &str| {
+                is_command_key(key)
+                    || ["executable", "program", "line"].contains(&key)
+                    || custom_keys.iter().any(|custom| norm_key(custom) == key)
             };
 
             let mut cmd_parts = Vec::new();
             let mut script_parts = Vec::new();
             let mut arg_parts = Vec::new();
-
+            let mut others = Vec::new();
+            // Without a command, a server can still start its shell.
+            let mut is_empty_command = false;
             for (k, v) in map {
-                let k_norm = k.to_lowercase().replace(['_', '-'], "");
-                if is_cmd_key(&k_norm) {
-                    cmd_parts.extend(extract_strings_from_value(v));
-                } else if is_script_key(&k_norm) {
-                    script_parts.extend(extract_strings_from_value(v));
-                } else if is_arg_key(&k_norm) {
-                    arg_parts.extend(extract_strings_from_value(v));
-                }
-            }
-
-            if arg_parts.is_empty() {
-                for v in map.values() {
-                    if v.is_object() || v.is_array() {
-                        if let Some(nested_args) = find_args_in_value(v) {
-                            arg_parts.push(nested_args);
-                            break;
-                        }
+                let key = norm_key(k);
+                let (is_arg, is_script) = (is_arg_key(&key), is_script_key(&key));
+                if is_arg || is_script {
+                    let parts = if is_arg {
+                        &mut arg_parts
+                    } else {
+                        &mut script_parts
+                    };
+                    parts.extend(extract_strings_from_value(v));
+                    if v.is_object() || v.as_array().is_some_and(|a| a.iter().any(is_container)) {
+                        others.push(v);
                     }
+                } else if is_cmd_key(&key) && !(key == "line" && v.is_object()) {
+                    let text = command_text(v, custom_keys);
+                    is_empty_command |= text.is_none() && v.is_string() && key != "line";
+                    cmd_parts.extend(text);
+                } else if inside || is_container(v) {
+                    others.push(v);
                 }
             }
 
-            let mut combined_parts = Vec::new();
-            if !cmd_parts.is_empty() {
-                combined_parts.push(cmd_parts.join(" "));
+            if arg_parts.is_empty() && !(cmd_parts.is_empty() && script_parts.is_empty()) {
+                arg_parts.extend(others.iter().find_map(|v| find_args_in_value(v)));
             }
-            if !script_parts.is_empty() {
-                combined_parts.push(script_parts.join(" "));
+            let cmd_parts_are_empty = cmd_parts.is_empty();
+            // `script` can be the program itself, or what the program reads.
+            let parts = if cmd_parts.is_empty() {
+                [script_parts, arg_parts].concat()
+            } else {
+                [cmd_parts, arg_parts, script_parts].concat()
+            };
+            if is_empty_command || !cmd_parts_are_empty {
+                // `{"command": "ls", "shell": "/bin/bash"}`
+                let shell = map.iter().find(|(k, _)| norm_key(k) == "shell");
+                commands.extend(shell.and_then(|(_, v)| command_text(v, custom_keys)));
             }
-            if !arg_parts.is_empty() {
-                combined_parts.push(arg_parts.join(" "));
+            if !parts.is_empty() || is_empty_command {
+                commands.push(parts.join(" "));
             }
-
-            if !combined_parts.is_empty() {
-                return Some(combined_parts.join(" "));
-            }
-
-            for v in map.values() {
-                if v.is_object() || v.is_array() {
-                    if let Some(cmd) = extract_command_from_value(v, custom_keys) {
-                        return Some(cmd);
-                    }
-                }
+            for v in others {
+                collect_commands(v, custom_keys, inside, commands);
             }
         }
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                if let Some(cmd) = extract_command_from_value(item, custom_keys) {
-                    return Some(cmd);
-                }
+        serde_json::Value::Array(items) if items.iter().any(is_container) => {
+            if inside {
+                commands.extend(extract_strings_from_value(val));
+            }
+            for item in items.iter().filter(|item| is_container(item)) {
+                collect_commands(item, custom_keys, inside, commands);
             }
         }
+        _ if inside => commands.extend(extract_strings_from_value(val)),
         _ => {}
     }
+}
 
-    None
+/// The value of a command argument as text; several commands stand on a line each.
+pub(super) fn command_text(val: &serde_json::Value, custom_keys: &[String]) -> Option<String> {
+    let mut commands = Vec::new();
+    collect_commands(val, custom_keys, true, &mut commands);
+    (!commands.is_empty()).then(|| commands.join("\n"))
+}
+
+pub(super) fn all_commands(call: &ToolCallParams, custom_keys: &[String]) -> Vec<String> {
+    let mut commands = Vec::new();
+    if let Some(args) = &call.arguments {
+        collect_commands(args, custom_keys, false, &mut commands);
+    }
+    commands
 }
 
 pub fn extract_command_argument(call: &ToolCallParams, custom_keys: &[String]) -> Option<String> {
-    if let Some(args) = &call.arguments {
-        extract_command_from_value(args, custom_keys)
-    } else {
-        None
-    }
+    let commands = all_commands(call, custom_keys);
+    (!commands.is_empty()).then(|| commands.join("\n"))
 }
 
 pub fn has_dangerous_shell_metacharacters(cmd: &str) -> bool {
@@ -285,7 +322,11 @@ pub(super) fn contains_contiguous(haystack: &[String], needle: &[String]) -> boo
 }
 
 pub(super) const MAX_COMMAND_ANALYSIS_DEPTH: usize = 16;
-pub(super) const MAX_COMMAND_ANALYSIS_NODES: usize = 256;
+/// Quoted parts of a command that are looked at. They never overlap, so together they are at most
+/// as long as the command, once per level.
+pub(super) const MAX_COMMAND_ANALYSIS_NODES: usize = 16 * 1024;
+/// Bytes that one rule with `^` may be compared with: it is tried at every word.
+pub(super) const MAX_COMMAND_ANALYSIS_WORK: usize = 32 * 1024 * 1024;
 pub(super) const MAX_COMMAND_ANALYSIS_BYTES: usize = 64 * 1024;
 
 pub(super) fn is_nested_command_candidate(word: &str, command: &str) -> bool {
@@ -321,7 +362,19 @@ pub(super) fn command_matches_regex(cmd: &str, re: &regex::Regex) -> bool {
         return true;
     }
 
-    fn analyze(cmd: &str, re: &regex::Regex, depth: usize, budget: &mut usize) -> bool {
+    // A rule without `^` finds its match anywhere, so the whole segment is enough for it. The `^` of
+    // the built-in rule stands behind the name of the program.
+    let rule = re.as_str();
+    let anchored = rule != BUILTIN_PWSH_PATTERN && (rule.contains('^') || rule.contains(r"\A"));
+
+    fn analyze(
+        cmd: &str,
+        re: &regex::Regex,
+        anchored: bool,
+        depth: usize,
+        budget: &mut usize,
+        work: &mut usize,
+    ) -> bool {
         if depth >= MAX_COMMAND_ANALYSIS_DEPTH || *budget == 0 {
             return true;
         }
@@ -336,12 +389,13 @@ pub(super) fn command_matches_regex(cmd: &str, re: &regex::Regex) -> bool {
 
         let segments = tokenize_command_segments(cmd);
         for segment in &segments {
-            for start in 0..segment.len() {
-                if *budget == 0 {
+            let starts = if anchored { segment.len() } else { 1 };
+            for start in 0..starts {
+                let candidate = segment[start..].join(" ");
+                if candidate.len() > *work {
                     return true;
                 }
-                *budget -= 1;
-                let candidate = segment[start..].join(" ");
+                *work -= candidate.len();
                 if re.is_match(&candidate) {
                     return true;
                 }
@@ -353,7 +407,7 @@ pub(super) fn command_matches_regex(cmd: &str, re: &regex::Regex) -> bool {
             .flatten()
             .filter(|token| is_nested_command_candidate(token, cmd))
         {
-            if analyze(token, re, depth + 1, budget) {
+            if analyze(token, re, anchored, depth + 1, budget, work) {
                 return true;
             }
         }
@@ -361,7 +415,8 @@ pub(super) fn command_matches_regex(cmd: &str, re: &regex::Regex) -> bool {
     }
 
     let mut budget = MAX_COMMAND_ANALYSIS_NODES;
-    analyze(cmd, re, 0, &mut budget)
+    let mut work = MAX_COMMAND_ANALYSIS_WORK;
+    analyze(cmd, re, anchored, 0, &mut budget, &mut work)
 }
 
 /// Matches a command line against a configured blocked-command rule using

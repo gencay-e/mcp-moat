@@ -59,7 +59,7 @@ pub(super) async fn drain<E>(
                     );
                 }
 
-                if held.is_empty() || held.len() + sanitized_line.len() < MAX_HELD {
+                if held.len() + sanitized_line.len() < MAX_HELD {
                     held.push_str(&sanitized_line);
                     held.push('\n');
                 } else {

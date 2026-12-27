@@ -1938,3 +1938,151 @@ fn listed_tools_with_unclear_names_ask_for_protected_files() {
         assert!(matches!(decide(tool, ".mcp.json"), Decision::Allow));
     }
 }
+
+#[test]
+fn git_tools_with_modes_ask_before_they_delete() {
+    let dir = ScratchDir::new("git-modes");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let mut config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        ..PolicyConfig::default()
+    };
+    config.apply_preset("git").unwrap();
+    // Without repo_path and with cwd outside allowed_paths, git tools block fail-closed.
+    assert!(matches!(
+        decide_in(
+            &config,
+            "git_branch",
+            json!({"mode": "delete", "branchName": "old"})
+        ),
+        Decision::Block(_)
+    ));
+    for (tool, args) in [
+        (
+            "git_branch",
+            json!({"repo_path": repo, "mode": "delete", "branchName": "old"}),
+        ),
+        (
+            "git_branch",
+            json!({"repo_path": repo, "operation": "Rename", "name": "old"}),
+        ),
+        (
+            "git_branch",
+            json!({"repo_path": repo, "name": "old", "delete": true}),
+        ),
+        (
+            "git_branch",
+            json!({"repo_path": repo, "mode": "create", "branchName": "old", "force": true}),
+        ),
+        (
+            "git_remote",
+            json!({"repo_path": repo, "mode": "set-url", "url": "https://a.test/x"}),
+        ),
+        (
+            "git_remote",
+            json!({"repo_path": repo, "action": "add", "url": "https://a.test/x"}),
+        ),
+    ] {
+        let decision = decide_in(&config, tool, args.clone());
+        assert!(
+            matches!(decision, Decision::AskOperator { .. }),
+            "{args}: {decision:?}"
+        );
+    }
+    for args in [
+        json!({"repo_path": repo, "mode": "list"}),
+        json!({"repo_path": repo, "mode": "show-current", "delete": false}),
+        json!({"repo_path": repo, "branch_type": "all"}),
+        json!({"repo_path": repo, "mode": "create", "branchName": "new"}),
+    ] {
+        assert_eq!(
+            decide_in(&config, "git_branch", args.clone()),
+            Decision::Allow,
+            "{args}"
+        );
+    }
+    let read_only = PolicyConfig {
+        read_only: true,
+        ..config
+    };
+    for mode in ["delete", "create"] {
+        let decision = decide_in(
+            &read_only,
+            "git_branch",
+            json!({"repo_path": repo, "mode": mode}),
+        );
+        assert!(matches!(decision, Decision::Block(_)), "{decision:?}");
+    }
+}
+
+#[test]
+fn git_tools_do_not_use_a_repository_above_the_allowed_folder() {
+    let dir = ScratchDir::new("outer-repo");
+    for folder in ["repo/.git", "repo/pkg/src", "repo/pkg/sub/.git"] {
+        std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+    }
+    std::fs::write(dir.path().join("repo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        dir.path().join("repo/pkg/sub/.git/HEAD"),
+        "ref: refs/heads/main\n",
+    )
+    .unwrap();
+    let package = dir.path().join("repo/pkg");
+    let decide = |allowed: PathBuf, tool: &str, path: PathBuf| {
+        let mut config = PolicyConfig {
+            allowed_paths: vec![allowed],
+            always_allow_tools: vec!["git_init".into()],
+            ..PolicyConfig::default()
+        };
+        config.apply_preset("git").unwrap();
+        decide_in(&config, tool, json!({"path": path, "object": "HEAD"}))
+    };
+    for path in [package.clone(), package.join("src")] {
+        let decision = decide(package.clone(), "git_show", path);
+        assert!(matches!(decision, Decision::Block(_)), "{decision:?}");
+    }
+    // A repository of its own, the whole repository, and a tool that makes one
+    for (allowed, tool, path) in [
+        (package.clone(), "git_show", package.join("sub")),
+        (dir.path().join("repo"), "git_show", package.clone()),
+        (package.clone(), "git_init", package.join("src")),
+    ] {
+        assert_eq!(decide(allowed, tool, path), Decision::Allow, "{tool}");
+    }
+}
+
+#[test]
+fn git_diff_does_not_compare_files_outside_a_repository() {
+    let dir = ScratchDir::new("no-repo");
+    std::fs::create_dir_all(dir.path().join("one/.git")).unwrap();
+    std::fs::write(dir.path().join("one/.git/HEAD"), "ref: refs/heads/main").unwrap();
+    let mut config = PolicyConfig {
+        allowed_paths: vec![dir.path().to_path_buf()],
+        ..PolicyConfig::default()
+    };
+    config.apply_preset("git").unwrap();
+    let decide = |tool: &str, path: PathBuf, target: &str| {
+        decide_in(&config, tool, json!({"path": path, "target": target}))
+    };
+    let one = dir.path().join("one");
+    for (path, target) in [
+        (dir.path().to_path_buf(), "main"),
+        (one.clone(), "../../secret.txt"),
+        (one.clone(), "~/secret.txt"),
+    ] {
+        let decision = decide("git_diff", path, target);
+        assert!(
+            matches!(decision, Decision::Block(_)),
+            "{target}: {decision:?}"
+        );
+    }
+    for target in ["main", "HEAD~1", "origin/main", "v1..feature/x"] {
+        assert_eq!(
+            decide("git_diff", one.clone(), target),
+            Decision::Allow,
+            "{target}"
+        );
+    }
+}

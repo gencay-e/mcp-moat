@@ -2,26 +2,39 @@
 use super::*;
 
 /// Argument keys that name the directory other relative paths in the same call refer to.
-pub(super) const BASE_DIR_KEYS: [&str; 7] = [
+pub(super) const BASE_DIR_KEYS: [&str; 17] = [
     "repopath",
     "repositorypath",
     "repodir",
+    "repo",
+    "repository",
     "cwd",
     "workdir",
     "workingdir",
     "workingdirectory",
+    "basedir",
+    "basepath",
+    "root",
+    "rootdir",
+    "directory",
+    "dir",
+    "projectdir",
+    "workspacedir",
 ];
 
 pub(super) fn is_relative_path_text(s: &str) -> bool {
-    let t = s.trim();
-    if t.is_empty() || t.starts_with('/') || t.starts_with('\\') || t.starts_with('~') {
-        return false;
-    }
-    if t.to_ascii_lowercase().starts_with("file://") {
-        return false;
-    }
-    let bytes = t.as_bytes();
-    !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    let check = |text: &str| {
+        let t = text.trim();
+        if t.is_empty() || t.starts_with('/') || t.starts_with('\\') || t.starts_with('~') {
+            return false;
+        }
+        if t.to_ascii_lowercase().starts_with("file://") {
+            return false;
+        }
+        let bytes = t.as_bytes();
+        !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    };
+    check(s) && check(&percent_decode_repeatedly(s.trim()))
 }
 
 /// A relative path next to a base directory key (`repo_path`, `cwd`, ...) can be meant relative to
@@ -48,6 +61,28 @@ pub(super) fn is_http_url(s: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
+/// Addresses of a remote host that git or a browser takes: `ssh://`, `wss://`, `git@host:a/b.git`.
+fn is_remote_url(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    if ["ssh://", "git://", "ws://", "wss://"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+        || lower == "about:blank"
+    {
+        return true;
+    }
+    let is_name = |text: &str| {
+        text.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    lower
+        .split_once(':')
+        .and_then(|(host, _)| host.split_once('@'))
+        .is_some_and(|(user, host)| is_name(user) && is_name(host))
+}
+
 /// `http://x/../../../a` is a path for a server that joins it with a folder.
 fn leaves_its_start(url: &str) -> bool {
     let mut depth = 0;
@@ -69,7 +104,7 @@ pub(super) fn push_path_candidate(
     base: &Option<String>,
     url_key: bool,
 ) {
-    if url_key && is_http_url(value) {
+    if url_key && (is_http_url(value) || is_remote_url(value)) && !leaves_its_start(value) {
         return;
     }
     if value
@@ -203,7 +238,30 @@ pub(super) fn extract_paths_with_ignored_keys(
             for (k, v) in first.into_iter().chain(others) {
                 let k_norm = norm_key(k);
                 let ignored = ignore_keys.iter().any(|ik| norm_key(ik) == k_norm);
+                let matches_custom = custom_path_keys.iter().any(|ck| norm_key(ck) == k_norm);
+                let is_known_key = matches_custom
+                    || single_keys.iter().any(|sk| *sk == k_norm)
+                    || array_keys.iter().any(|ak| *ak == k_norm)
+                    || k_norm.starts_with("file")
+                    || k_norm.starts_with("path");
                 let mut push = |value: &str, url_key: bool| {
+                    // `database_url`, `redirect_uri` and `filter_url` can hold any text. Only a
+                    // clear path or a `file:` address counts there.
+                    if url_key
+                        && !is_known_key
+                        && !is_evident_path(value, false)
+                        && !value.to_ascii_lowercase().contains("file:")
+                        && !is_protected_system_file(Path::new(value))
+                    {
+                        // The file of a database: `sqlite:///C:/x.db`, `sqlite:////etc/x.db`
+                        if let Some((_, file)) = value.split_once(":///") {
+                            let file = file.split('?').next().unwrap_or(file);
+                            if is_evident_path(file, false) || file.starts_with('/') {
+                                paths.push(file.to_string());
+                            }
+                        }
+                        return;
+                    }
                     if BASE_DIR_KEYS.contains(&k_norm.as_str()) || !is_relative_path_text(value) {
                         push_path_candidate(paths, value, &None, url_key);
                     } else {
@@ -219,11 +277,10 @@ pub(super) fn extract_paths_with_ignored_keys(
                         }
                     }
                 };
-                let matches_custom = custom_path_keys.iter().any(|ck| norm_key(ck) == k_norm);
+                let url_key = is_url_key(&k_norm);
                 let is_path_key = !ignored
-                    && (matches_custom
-                        || single_keys.iter().any(|sk| *sk == k_norm)
-                        || array_keys.iter().any(|ak| *ak == k_norm)
+                    && (is_known_key
+                        || url_key
                         || k_norm.ends_with("path")
                         || k_norm.ends_with("paths")
                         || k_norm.ends_with("dir")
@@ -232,21 +289,23 @@ pub(super) fn extract_paths_with_ignored_keys(
                         || k_norm.ends_with("directories")
                         || k_norm.ends_with("folders")
                         || k_norm.ends_with("file")
-                        || k_norm.ends_with("files")
-                        || k_norm.starts_with("file")
-                        || k_norm.starts_with("path"));
+                        || k_norm.ends_with("files"));
 
                 if is_path_key {
-                    let url_key = is_url_key(&k_norm);
                     if let Some(s) = v.as_str() {
-                        push(s, url_key);
-                        // Python servers also accept a list written as a JSON string.
-                        if s.trim_start().starts_with('[') {
-                            if let Ok(items) = serde_json::from_str::<Vec<String>>(s) {
-                                for item in &items {
-                                    push(item, url_key);
-                                }
+                        // Python servers also accept a list written as a JSON string. Push only the
+                        // decoded items so Windows JSON strings don't fail on their inner colon.
+                        let parsed_list = s
+                            .trim_start()
+                            .starts_with('[')
+                            .then(|| serde_json::from_str::<Vec<String>>(s).ok())
+                            .flatten();
+                        if let Some(items) = parsed_list {
+                            for item in &items {
+                                push(item, url_key);
                             }
+                        } else {
+                            push(s, url_key);
                         }
                     } else if let Some(arr) = v.as_array() {
                         for item in arr {
@@ -257,7 +316,8 @@ pub(super) fn extract_paths_with_ignored_keys(
                     } else if let Some(files) = v.as_object().filter(|_| {
                         matches_custom
                             || (k_norm.starts_with("file") && k_norm.ends_with('s'))
-                            || ["filemap", "pathcontents"].contains(&k_norm.as_str())
+                            || ["filemap", "filesmap", "filedata", "pathmap", "pathcontents"]
+                                .contains(&k_norm.as_str())
                             || ["files", "paths", "folders", "directories"]
                                 .iter()
                                 .any(|end| k_norm.ends_with(end))
@@ -266,7 +326,11 @@ pub(super) fn extract_paths_with_ignored_keys(
                         // file, `{"paths": {"/users": {"get": {}}}}`
                         let all_texts = files.values().all(|v| v.is_string() || v.is_null());
                         for name in files.keys() {
-                            if k_norm != "paths" || all_texts || is_evident_name(name) {
+                            if k_norm != "paths"
+                                || all_texts
+                                || is_evident_name(name)
+                                || is_protected_system_file(Path::new(name))
+                            {
                                 push(name, url_key);
                             }
                         }
@@ -447,7 +511,10 @@ fn is_evident_path(s: &str, is_text: bool) -> bool {
     // `/x\n/../etc/passwd` before it opens the file.
     if s.contains('\n') {
         let mut resolved: Vec<&str> = Vec::new();
-        for segment in s.split('/').filter(|segment| !["", "."].contains(segment)) {
+        for segment in s
+            .split(['/', '\\'])
+            .filter(|segment| !["", "."].contains(segment))
+        {
             if segment == ".." {
                 resolved.pop();
             } else {
@@ -460,6 +527,7 @@ fn is_evident_path(s: &str, is_text: bool) -> bool {
                 .is_some_and(|first| Path::new("/").join(first).exists());
         let starts_as_path = absolute
             || has_drive_prefix(s)
+            || s.to_ascii_lowercase().starts_with("file:/")
             || ["./", "../", "~/", ".\\", "..\\", "~\\"]
                 .iter()
                 .any(|start| s.starts_with(start));
@@ -530,42 +598,79 @@ const PLAIN_TEXT_KEYS: [&str; 22] = [
 pub(super) fn decode_json_strings(
     args: Option<&serde_json::Value>,
 ) -> std::result::Result<Option<serde_json::Value>, String> {
-    let Some(map) = args.and_then(|args| args.as_object()) else {
-        return Ok(None);
-    };
-    let mut decoded = None;
-    for (key, value) in map {
-        let Some(text) = value.as_str().map(str::trim) else {
-            continue;
-        };
-        let inner = match (text.chars().next(), text.chars().last()) {
-            (Some('{'), Some('}')) | (Some('['), Some(']')) => text[1..].trim_start(),
-            _ => continue,
-        };
-        if PLAIN_TEXT_KEYS.contains(&norm_key(key).as_str()) {
-            continue;
+    const MAX_JSON_DECODE_DEPTH: usize = 8;
+
+    fn decode_value(
+        val: &serde_json::Value,
+        key_name: &str,
+        is_plain_text: bool,
+        depth: usize,
+    ) -> std::result::Result<Option<serde_json::Value>, String> {
+        if depth > MAX_JSON_DECODE_DEPTH {
+            return Err(format!(
+                "The JSON nesting in '{key_name}' exceeded the verification limit"
+            ));
         }
-        match serde_json::from_str::<serde_json::Value>(text) {
-            Ok(value) => {
-                decoded.get_or_insert_with(|| map.clone())[key] = value;
+        match val {
+            serde_json::Value::String(raw) if !is_plain_text => {
+                let text = raw.trim();
+                let inner = match (text.chars().next(), text.chars().last()) {
+                    (Some('{'), Some('}')) | (Some('['), Some(']')) => text[1..].trim_start(),
+                    _ => return Ok(None),
+                };
+                match serde_json::from_str::<serde_json::Value>(text) {
+                    Ok(_) if crate::protocol::has_duplicate_json_keys(text) => Err(format!(
+                        "The JSON text in '{key_name}' has the same key twice"
+                    )),
+                    Ok(parsed) => {
+                        let nested = decode_value(&parsed, key_name, false, depth + 1)?;
+                        Ok(Some(nested.unwrap_or(parsed)))
+                    }
+                    // Other text in brackets, such as `[draft] notes`, `[0-9]` or a CSS selector, is fine.
+                    Err(_)
+                        if inner.starts_with('"')
+                            || (text.starts_with('[')
+                                && text.contains('"')
+                                && (inner.starts_with(['{', '[', '-'])
+                                    || inner.starts_with(|c: char| c.is_ascii_digit())
+                                    || ["NaN", "Infinity", "null", "true", "false"]
+                                        .iter()
+                                        .any(|word| inner.starts_with(word)))) =>
+                    {
+                        Err(format!(
+                            "The JSON text in '{key_name}' could not be verified"
+                        ))
+                    }
+                    Err(_) => Ok(None),
+                }
             }
-            // Other text in brackets, such as `[draft] notes`, `[0-9]` or a CSS selector, is fine.
-            Err(_)
-                if inner.starts_with('"')
-                    || (text.starts_with('[')
-                        && text.contains('"')
-                        && (inner.starts_with(['{', '[', '-'])
-                            || inner.starts_with(|c: char| c.is_ascii_digit())
-                            || ["NaN", "Infinity", "null", "true", "false"]
-                                .iter()
-                                .any(|word| inner.starts_with(word)))) =>
-            {
-                return Err(format!("The JSON text in '{key}' could not be verified"));
+            serde_json::Value::Object(map) => {
+                let mut changed: Option<serde_json::Map<String, serde_json::Value>> = None;
+                for (k, v) in map {
+                    let plain = PLAIN_TEXT_KEYS.contains(&norm_key(k).as_str());
+                    if let Some(new_v) = decode_value(v, k, plain, depth)? {
+                        changed.get_or_insert_with(|| map.clone())[k] = new_v;
+                    }
+                }
+                Ok(changed.map(serde_json::Value::Object))
             }
-            Err(_) => {}
+            serde_json::Value::Array(items) => {
+                let mut changed: Option<Vec<serde_json::Value>> = None;
+                for (idx, item) in items.iter().enumerate() {
+                    if let Some(new_item) = decode_value(item, key_name, is_plain_text, depth)? {
+                        changed.get_or_insert_with(|| items.clone())[idx] = new_item;
+                    }
+                }
+                Ok(changed.map(serde_json::Value::Array))
+            }
+            _ => Ok(None),
         }
     }
-    Ok(decoded.map(serde_json::Value::Object))
+
+    let Some(args) = args.filter(|a| a.is_object()) else {
+        return Ok(None);
+    };
+    decode_value(args, "arguments", false, 0)
 }
 
 pub fn extract_all_path_arguments(call: &ToolCallParams, custom_keys: &[String]) -> Vec<String> {

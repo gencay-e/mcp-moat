@@ -19,7 +19,9 @@ mod windows {
 
     /// Configure a command before spawn so no child code can run before job assignment.
     pub fn prepare(command: &mut tokio::process::Command) {
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        // Without the console of moat, the server can neither read nor answer the approval prompt.
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
     }
 
     /// Assign a prepared child to a job, then resume its sole initial thread.
@@ -138,3 +140,47 @@ mod windows {
 }
 #[cfg(windows)]
 pub use windows::{attach_and_resume, prepare, ChildJob};
+
+#[cfg(unix)]
+mod unix {
+    use std::io;
+
+    /// The process group of the server. Dropping it ends what is left of the group, also the
+    /// processes that a launcher (`npx`, `uvx`, `sh`) started.
+    pub struct ChildJob(i32);
+
+    /// Start the server in its own session. It has no terminal there: it can neither stop on a read
+    /// from the terminal nor write to the approval prompt.
+    pub fn prepare(command: &mut tokio::process::Command) {
+        // SAFETY: `setsid` is async-signal-safe and takes no arguments.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// The server already runs; the name matches the Windows version.
+    pub fn attach_and_resume(child: &mut tokio::process::Child) -> io::Result<ChildJob> {
+        child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|pid| *pid > 1)
+            .map(ChildJob)
+            .ok_or_else(|| io::Error::other("child has exited"))
+    }
+
+    impl Drop for ChildJob {
+        fn drop(&mut self) {
+            // SAFETY: a negative pid names the process group that `setsid` made for the server.
+            unsafe {
+                libc::kill(-self.0, libc::SIGKILL);
+            }
+        }
+    }
+}
+#[cfg(unix)]
+pub use unix::{attach_and_resume, prepare, ChildJob};

@@ -27,10 +27,10 @@ fn resolve_windows(
     use std::path::Path;
     let command = Path::new(command);
     let extensions: Vec<String> = pathext
-        .unwrap_or(OsStr::new(".EXE;.CMD;.BAT"))
+        .unwrap_or(OsStr::new(".EXE;.COM;.CMD;.BAT"))
         .to_string_lossy()
         .split(';')
-        .map(str::to_ascii_lowercase)
+        .map(|s| s.trim().to_ascii_lowercase())
         .filter(|ext| matches!(ext.as_str(), ".exe" | ".com" | ".cmd" | ".bat"))
         .collect();
     let explicit = command.is_absolute() || command.components().count() > 1;
@@ -40,23 +40,33 @@ fn resolve_windows(
         path.map(std::env::split_paths)
             .into_iter()
             .flatten()
-            .filter(|dir| !dir.as_os_str().is_empty())
+            // A relative entry is a folder of the project moat was started in.
+            .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(command))
             .collect()
     };
     for candidate in candidates {
-        if candidate.extension().is_some() {
-            if candidate.is_file() {
-                return std::path::absolute(candidate);
-            }
-        } else {
-            for ext in &extensions {
-                let mut name = candidate.as_os_str().to_owned();
-                name.push(ext);
-                let name = PathBuf::from(name);
-                if name.is_file() {
-                    return std::path::absolute(name);
+        if let Some(ext) = candidate.extension().and_then(|e| e.to_str()) {
+            let ext_lower = format!(".{}", ext.to_ascii_lowercase());
+            if matches!(ext_lower.as_str(), ".exe" | ".com" | ".cmd" | ".bat") {
+                if extensions.contains(&ext_lower) && candidate.is_file() {
+                    return std::path::absolute(candidate);
                 }
+                continue;
+            }
+            if matches!(
+                ext_lower.as_str(),
+                ".ps1" | ".vbs" | ".js" | ".wsf" | ".msc"
+            ) {
+                continue;
+            }
+        }
+        for ext in &extensions {
+            let mut name = candidate.as_os_str().to_owned();
+            name.push(ext);
+            let name = PathBuf::from(name);
+            if name.is_file() {
+                return std::path::absolute(name);
             }
         }
     }

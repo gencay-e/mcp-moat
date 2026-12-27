@@ -132,71 +132,293 @@ fn misspelled_key<'a>(
         .find(|key| !known.contains(key) && known.contains(&fold_key(key).as_str()))
 }
 
+/// Checks recursively whether a JSON document contains duplicate object keys at any nesting depth, or
+/// cannot be checked for them.
+pub fn has_duplicate_json_keys(line: &str) -> bool {
+    use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::collections::HashSet;
+    use std::fmt;
+
+    struct CheckDup;
+
+    impl<'de> DeserializeSeed<'de> for CheckDup {
+        type Value = bool;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct DupVisitor;
+
+            impl<'de> Visitor<'de> for DupVisitor {
+                type Value = bool;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("any JSON value")
+                }
+
+                fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_str<E>(self, _: &str) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_string<E>(self, _: String) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_unit<E>(self) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_none<E>(self) -> Result<bool, E> {
+                    Ok(false)
+                }
+                fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+                    d.deserialize_any(self)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+                    let mut dup = false;
+                    while let Some(found) = seq.next_element_seed(CheckDup)? {
+                        dup |= found;
+                    }
+                    Ok(dup)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+                    let mut seen = HashSet::new();
+                    let mut dup = false;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key) {
+                            dup = true;
+                        }
+                        dup |= map.next_value_seed(CheckDup)?;
+                    }
+                    Ok(dup)
+                }
+            }
+
+            deserializer.deserialize_any(DupVisitor)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(line);
+    // What cannot be read here (too deep, a number that is too large) could hide a second key.
+    !matches!(CheckDup.deserialize(&mut de), Ok(false))
+}
+
 /// Reads a message of the client. Fails also if a key differs from a key of the protocol only in
-/// its case.
+/// its case or if any object contains duplicate keys.
 pub fn parse_client_message(line: &str) -> Result<JsonRpcRequest, serde_json::Error> {
     use serde::de::{Error, IgnoredAny};
     let keys: std::collections::BTreeMap<String, IgnoredAny> = serde_json::from_str(line)?;
     let request: Result<JsonRpcRequest, _> = serde_json::from_str(line);
+    if request.is_ok() && has_duplicate_json_keys(line) {
+        return Err(Error::custom(
+            "duplicate JSON object key, or content that cannot be checked for one",
+        ));
+    }
+    let completion_keys = ["ref", "argument", "context", "name", "arguments", "uri"];
     let params = request.as_ref().ok().and_then(|request| {
-        let checked = ["tools/", "resources/", "prompts/"];
-        checked
+        let checked = ["tools/", "resources/", "prompts/", "completion/"];
+        let prefix = checked
             .iter()
             .find(|prefix| request.method.starts_with(*prefix))?;
-        request.params.as_ref()?.as_object()
+        let obj = request.params.as_ref()?.as_object()?;
+        Some((*prefix, obj))
     });
-    if let Some(key) = misspelled_key(keys.keys(), &MESSAGE_KEYS)
-        .or_else(|| misspelled_key(params?.keys(), &PARAMS_KEYS))
-    {
+    if let Some(key) = misspelled_key(keys.keys(), &MESSAGE_KEYS).or_else(|| {
+        params.and_then(|(prefix, obj)| {
+            let known: &[&str] = if prefix == "completion/" {
+                &completion_keys
+            } else {
+                &PARAMS_KEYS
+            };
+            misspelled_key(obj.keys(), known)
+        })
+    }) {
         return Err(Error::custom(format!("unexpected case of the key `{key}`")));
     }
     request
 }
 
-/// Is this a reply to a request of the server? It has no method.
+/// Is this a reply to a request of the server? It has no method, valid `jsonrpc: "2.0"`,
+/// valid `id`, strictly one of `result` or `error`, and no duplicate/misspelled keys.
 pub fn is_client_response(line: &str) -> bool {
+    if has_duplicate_json_keys(line) {
+        return false;
+    }
     serde_json::from_str::<Value>(line).is_ok_and(|value| {
         value.as_object().is_some_and(|message| {
+            let valid_version = message.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+            let valid_id = message
+                .get("id")
+                .is_some_and(|id| id.is_null() || id.is_string() || id.is_i64() || id.is_u64());
             misspelled_key(message.keys(), &MESSAGE_KEYS).is_none()
+                && valid_version
+                && valid_id
                 && !message.contains_key("method")
-                && message.contains_key("id")
-                && (message.contains_key("result") || message.contains_key("error"))
+                && (message.contains_key("result") ^ message.contains_key("error"))
         })
+    })
+}
+
+/// Validated `completion/complete` checks so `ref.uri`, `context.arguments`, and `argument`
+/// are each checked independently without overwriting one another.
+#[derive(Debug, Clone)]
+pub struct CompletionCheck {
+    pub resource_uri: Option<String>,
+    pub prompt_calls: Vec<ToolCallParams>,
+}
+
+/// Strictly parses `completion/complete` params; rejects malformed structures instead of
+/// falling through unchecked.
+pub fn parse_completion_request(params: Option<&Value>) -> Result<CompletionCheck, String> {
+    let params = params
+        .and_then(Value::as_object)
+        .ok_or_else(|| "Invalid params: object required for completion/complete".to_string())?;
+    let reference = params
+        .get("ref")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            "Invalid params: 'ref' object is required for completion/complete".to_string()
+        })?;
+    for inner in ["ref", "argument", "context"] {
+        let inner = params.get(inner).and_then(Value::as_object);
+        let known = ["type", "name", "uri", "value", "arguments"];
+        if let Some(key) = inner.and_then(|inner| misspelled_key(inner.keys(), &known)) {
+            return Err(format!(
+                "Invalid params: unexpected case of the key '{key}'"
+            ));
+        }
+    }
+    let ref_name = reference.get("name").and_then(Value::as_str);
+    let ref_uri = reference.get("uri").and_then(Value::as_str);
+    let prompt_name = match (ref_name, ref_uri) {
+        (Some(n), _) => n.to_string(),
+        (None, Some(u)) => u.to_string(),
+        (None, None) => {
+            return Err(
+                "Invalid params: 'ref.name' or 'ref.uri' string is required for completion/complete"
+                    .to_string(),
+            );
+        }
+    };
+    let argument = params
+        .get("argument")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            "Invalid params: 'argument' object is required for completion/complete".to_string()
+        })?;
+    let arg_name = argument
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            "Invalid params: 'argument.name' string is required for completion/complete".to_string()
+        })?;
+    let arg_value = argument.get("value").ok_or_else(|| {
+        "Invalid params: 'argument.value' is required for completion/complete".to_string()
+    })?;
+    let mut prompt_calls = Vec::new();
+    if let Some(context) = params.get("context").filter(|value| !value.is_null()) {
+        let ctx_obj = context.as_object().ok_or_else(|| {
+            "Invalid params: 'context' must be an object for completion/complete".to_string()
+        })?;
+        if let Some(ctx_args) = ctx_obj.get("arguments").filter(|value| !value.is_null()) {
+            let ctx_map = ctx_args.as_object().ok_or_else(|| {
+                "Invalid params: 'context.arguments' must be an object for completion/complete"
+                    .to_string()
+            })?;
+            prompt_calls.push(ToolCallParams {
+                name: prompt_name.clone(),
+                arguments: Some(Value::Object(ctx_map.clone())),
+            });
+        }
+    }
+    // Check `argument` separately so it can never overwrite a key in `context.arguments`.
+    let mut single = serde_json::Map::new();
+    // Clients ask for completions before anything is typed. An empty value names no file.
+    if arg_value.as_str() != Some("") {
+        single.insert(arg_name.to_string(), arg_value.clone());
+    }
+    prompt_calls.push(ToolCallParams {
+        name: prompt_name,
+        arguments: Some(Value::Object(single)),
+    });
+    Ok(CompletionCheck {
+        resource_uri: ref_uri.map(str::to_string),
+        prompt_calls,
     })
 }
 
 /// The arguments of `completion/complete` in the form of the prompt or resource they belong to.
 pub fn completion_arguments(params: &Value) -> Option<ToolCallParams> {
-    let reference = params.get("ref")?;
-    let name = reference.get("name").or_else(|| reference.get("uri"))?;
-    let argument = params.get("argument")?;
-    let mut arguments = params
-        .pointer("/context/arguments")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    arguments.insert(
-        argument.get("name")?.as_str()?.to_string(),
-        argument.get("value")?.clone(),
-    );
+    let check = parse_completion_request(Some(params)).ok()?;
+    let mut merged = serde_json::Map::new();
+    let name = check.prompt_calls.first()?.name.clone();
+    for call in check.prompt_calls {
+        if let Some(Value::Object(map)) = call.arguments {
+            merged.extend(map);
+        }
+    }
     Some(ToolCallParams {
-        name: name.as_str()?.to_string(),
-        arguments: Some(Value::Object(arguments)),
+        name,
+        arguments: Some(Value::Object(merged)),
     })
 }
 
 /// The id of a message that is too long to be read, from its first and last characters.
 pub fn id_of_long_message(start: &str, end: &str) -> Option<Value> {
+    use std::sync::OnceLock;
+    static FIRST: OnceLock<regex::Regex> = OnceLock::new();
+    static LAST: OnceLock<regex::Regex> = OnceLock::new();
     const ID: &str = r#""id"\s*:\s*(-?\d+|"[^"\\]*")"#;
     const VERSION: &str = r#""jsonrpc"\s*:\s*"2\.0""#;
-    let first = format!(r"^\s*\{{\s*(?:{VERSION}\s*,\s*)?{ID}\s*,");
-    let last = format!(r",\s*{ID}\s*(?:,\s*{VERSION}\s*)?\}}\s*$");
+    let first = FIRST.get_or_init(|| {
+        regex::Regex::new(&format!(r"^\s*\{{\s*(?:{VERSION}\s*,\s*)?{ID}\s*,"))
+            .expect("valid regex")
+    });
+    let last = LAST.get_or_init(|| {
+        regex::Regex::new(&format!(r",\s*{ID}\s*(?:,\s*{VERSION}\s*)?\}}\s*$"))
+            .expect("valid regex")
+    });
     [(first, start), (last, end)]
         .iter()
         .find_map(|(rule, text)| {
-            let found = regex::Regex::new(rule).ok()?.captures(text)?;
+            let found = rule.captures(text)?;
             serde_json::from_str(&found[1]).ok()
         })
+}
+
+/// Replaces `NaN` and `Infinity` outside of texts by `null`. Python writes them, but they are no
+/// valid JSON, so the message could not be checked.
+pub fn repair_numbers(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.contains("NaN") && !line.contains("Infinity") {
+        return line.into();
+    }
+    let mut out = String::with_capacity(line.len());
+    let (mut rest, mut in_text) = (line, false);
+    while let Some(c) = rest.chars().next() {
+        let word = ["-Infinity", "Infinity", "NaN"]
+            .into_iter()
+            .find(|word| !in_text && rest.starts_with(word));
+        let length = match (word, c) {
+            (Some(word), _) => word.len(),
+            // The character behind a backslash is part of the text, also a quote.
+            (None, '\\') if in_text => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+            _ => c.len_utf8(),
+        };
+        in_text ^= c == '"';
+        out.push_str(word.map_or(&rest[..length], |_| "null"));
+        rest = &rest[length..];
+    }
+    out.into()
 }
 
 /// Replaces half of a UTF-16 pair (`\ud83d` without its second half) by `\ufffd`. JavaScript
@@ -645,5 +867,16 @@ mod client_message_tests {
         assert!(is_client_response(
             r#"{"jsonrpc":"2.0","id":1,"result":{"Name":1}}"#
         ));
+    }
+
+    #[test]
+    fn a_second_key_cannot_hide_behind_unreadable_content() {
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        for extra in ["1", "1e400", &deep] {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"a","arguments":{{"path":"x","path":"y"}}}},"zz":{extra}}}"#
+            );
+            assert!(parse_client_message(&line).is_err(), "{line}");
+        }
     }
 }

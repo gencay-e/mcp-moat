@@ -69,13 +69,77 @@ pub fn filter_environment(
             !config.scrub_env
                 || !(matches!(
                     upper.as_str(),
-                    "TOKEN" | "SECRET" | "PASSWORD" | "API_KEY" | "SECRET_KEY" | "PGPASSWORD"
+                    "TOKEN"
+                        | "SECRET"
+                        | "PASSWORD"
+                        | "API_KEY"
+                        | "SECRET_KEY"
+                        | "PGPASSWORD"
+                        | "MYSQL_PWD"
+                        | "PGPASSFILE"
+                        | "AWS_ACCESS_KEY_ID"
+                        | "AWS_WEB_IDENTITY_TOKEN_FILE"
+                        | "AWS_SHARED_CREDENTIALS_FILE"
+                        | "GOOGLE_APPLICATION_CREDENTIALS"
+                        | "KUBECONFIG"
+                        | "DOCKER_AUTH_CONFIG"
+                        | "GIT_DIR"
+                        | "GIT_WORK_TREE"
+                        | "GIT_COMMON_DIR"
+                        | "GIT_INDEX_FILE"
+                        | "GIT_OBJECT_DIRECTORY"
+                        | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+                        | "GIT_CONFIG"
+                        | "GIT_CONFIG_COUNT"
+                        | "GIT_CONFIG_GLOBAL"
+                        | "GIT_CONFIG_SYSTEM"
+                        | "GIT_CONFIG_NOSYSTEM"
+                        | "GIT_CONFIG_PARAMETERS"
+                        | "GIT_SSH"
+                        | "GIT_SSH_COMMAND"
+                        | "GIT_EXEC_PATH"
+                        | "GIT_TEMPLATE_DIR"
+                        | "GIT_PAGER"
+                        | "GIT_EDITOR"
+                        | "GIT_SEQUENCE_EDITOR"
+                        | "GIT_EXTERNAL_DIFF"
+                        | "GIT_ASKPASS"
+                        | "GIT_PROXY_COMMAND"
+                        | "GIT_SSL_NO_VERIFY"
+                        | "LD_PRELOAD"
+                        | "LD_LIBRARY_PATH"
+                        | "LD_AUDIT"
+                        | "GLIBC_TUNABLES"
+                        | "NODE_OPTIONS"
+                        | "NODE_TLS_REJECT_UNAUTHORIZED"
+                        | "PYTHONPATH"
+                        | "PYTHONSTARTUP"
+                        | "PERL5OPT"
+                        | "RUBYOPT"
+                        | "JAVA_TOOL_OPTIONS"
+                        | "_JAVA_OPTIONS"
+                        | "JDK_JAVA_OPTIONS"
+                        | "BASH_ENV"
+                        | "ENV"
+                        | "ZDOTDIR"
+                        | "RUSTC_WRAPPER"
                 ) || upper.ends_with("_API_KEY")
                     || upper.ends_with("_PAT")
                     || upper.contains("_SECRET")
                     || upper.ends_with("_TOKEN")
                     || upper.ends_with("_PASSWORD")
-                    || upper.starts_with("MOAT_"))
+                    || upper.ends_with("_PASS")
+                    || upper.ends_with("_PWD")
+                    || upper.ends_with("_PASSWD")
+                    || upper.ends_with("_CREDENTIALS")
+                    || upper.ends_with("_TOKEN_FILE")
+                    || upper.ends_with("_PASSWORD_FILE")
+                    || upper.ends_with("_API_KEY_FILE")
+                    || upper.starts_with("MOAT_")
+                    || upper.starts_with("GIT_CONFIG_KEY_")
+                    || upper.starts_with("GIT_CONFIG_VALUE_")
+                    || upper.starts_with("DYLD_")
+                    || upper.starts_with("BASH_FUNC_"))
         })
         .collect()
 }

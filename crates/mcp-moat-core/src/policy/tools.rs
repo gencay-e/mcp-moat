@@ -167,7 +167,7 @@ pub fn is_modifying_tool(tool_name: &str, custom_tools: &[String]) -> bool {
 
 /// Settings of MCP clients and coding agents, and project files that run commands on their own.
 /// Whoever can write them can register an MCP server or a hook that runs outside of moat.
-const PROTECTED_AGENT_SETTINGS: [&str; 42] = [
+const PROTECTED_AGENT_SETTINGS: &[&str] = &[
     ".mcp.json",
     "mcp.json",
     "mcp_config.json",
@@ -181,11 +181,14 @@ const PROTECTED_AGENT_SETTINGS: [&str; 42] = [
     ".claude.json",
     ".claude",
     ".cursor",
+    ".cursorrules",
     ".windsurf",
+    ".windsurfrules",
     ".codex",
     ".gemini",
     ".continue",
     ".roo",
+    ".roorules",
     ".kiro",
     ".zed",
     ".crush.json",
@@ -203,19 +206,68 @@ const PROTECTED_AGENT_SETTINGS: [&str; 42] = [
     ".devcontainer.json",
     ".husky",
     ".githooks",
+    ".pre-commit-config.yaml",
+    ".lefthook.yml",
+    "lefthook.yml",
+    ".gitlab-ci.yml",
+    ".circleci",
     ".envrc",
+    // Shell startup files, credentials, and build configs that execute commands.
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".profile",
+    "config.fish",
+    "microsoft.powershell_profile.ps1",
+    ".cargo",
+    ".kube",
+    ".docker",
+    ".gnupg",
+    ".netrc",
+    "_netrc",
+    ".pypirc",
     // Read by `npx`, `uvx` and similar programs, which start MCP servers.
     ".npmrc",
     ".pnpmfile.cjs",
+    ".yarnrc",
     ".yarnrc.yml",
+    "pip.conf",
     "bunfig.toml",
     "uv.toml",
     "node_modules",
 ];
 
-/// True if a word in the name says that the tool reads (`obsidian_get_file_contents`, `readMedia`).
+/// True if a tool name clearly creates a directory (not moves/deletes/renames one).
+pub(super) fn is_dir_creation_tool(tool_name: &str) -> bool {
+    let lower = tool_name.to_ascii_lowercase().replace('-', "_");
+    matches!(
+        lower.as_str(),
+        "create_directory" | "create_dir" | "mkdir" | "make_dir" | "make_directory"
+    )
+}
+
+/// True if the name says that the tool moves, copies or deletes, so with a folder also all in it.
+pub(super) fn takes_whole_folder(tool_name: &str) -> bool {
+    let lower = tool_name.to_ascii_lowercase();
+    [
+        "move", "rename", "clean", "prune", "rmtree", "copy", "delete", "remove", "rmdir", "trash",
+        "purge", "wipe", "erase", "unlink", "shred", "destroy", "archive", "compress", "zip",
+        "sync", "upload", "transfer",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| ["rm", "mv", "cp", "del", "tar"].contains(&word))
+}
+
+/// True if a word in the name says that the tool reads (`obsidian_get_file_contents`, `readMedia`)
+/// without also naming a write action (`get_or_create`, `check_and_fix`).
 pub(super) fn reads_by_name(tool_name: &str) -> bool {
-    const WORDS: [&str; 32] = [
+    const READ_WORDS: [&str; 32] = [
         "read",
         "get",
         "list",
@@ -249,6 +301,42 @@ pub(super) fn reads_by_name(tool_name: &str) -> bool {
         "exists",
         "preview",
     ];
+    const WRITE_WORDS: [&str; 34] = [
+        "write",
+        "edit",
+        "create",
+        "delete",
+        "remove",
+        "modify",
+        "update",
+        "append",
+        "patch",
+        "copy",
+        "move",
+        "rename",
+        "save",
+        "replace",
+        "put",
+        "set",
+        "fix",
+        "autofix",
+        "insert",
+        "exec",
+        "run",
+        "eval",
+        "install",
+        "apply",
+        "push",
+        "drop",
+        "truncate",
+        "wipe",
+        "purge",
+        "clean",
+        "unlink",
+        "touch",
+        "overwrite",
+        "erase",
+    ];
     let mut spaced = String::new();
     for c in tool_name.chars() {
         if c.is_uppercase() {
@@ -256,90 +344,68 @@ pub(super) fn reads_by_name(tool_name: &str) -> bool {
         }
         spaced.extend(c.to_lowercase());
     }
-    spaced
+    let words: Vec<String> = spaced
         .split(|c: char| !c.is_alphanumeric())
         .chain(
             tool_name
                 .to_lowercase()
                 .split(|c: char| !c.is_alphanumeric()),
         )
-        .any(|word| WORDS.contains(&word))
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    if words
+        .iter()
+        .any(|word| WRITE_WORDS.contains(&word.as_str()))
+    {
+        return false;
+    }
+    words.iter().any(|word| READ_WORDS.contains(&word.as_str()))
 }
 
 pub(super) fn is_protected_system_file(path: &Path) -> bool {
-    // 1. Component-based check: if any segment in the path hierarchy matches protected directories or files
-    for comp in path.components() {
-        if let Component::Normal(os_str) = comp {
-            let seg = folded(&os_str.to_string_lossy());
-            let seg_trimmed = seg.trim_end_matches([' ', '.']);
-            if seg_trimmed == ".git"
-                || seg_trimmed == ".vscode"
-                || seg_trimmed == ".github"
-                || seg_trimmed == ".ssh"
-                || seg_trimmed == ".aws"
-                || seg_trimmed == "moat.toml"
-                || seg_trimmed == "fence.toml"
-                || seg_trimmed == ".gitmodules"
-                || seg_trimmed == ".gitconfig"
-                || seg_trimmed == "id_rsa"
-                || seg_trimmed == "id_ed25519"
-                || seg_trimmed == "id_ecdsa"
-                || seg_trimmed == "authorized_keys"
-                || seg_trimmed == "known_hosts"
-                || seg_trimmed == ".env"
-                || seg_trimmed.starts_with(".env.")
-                || PROTECTED_AGENT_SETTINGS.contains(&seg_trimmed)
-            {
-                return true;
-            }
+    let raw = path.to_string_lossy();
+    let decoded = percent_decode_repeatedly(&raw);
+    let raw_check = |text: &str| -> bool {
+        let normalized = text.replace('\\', "/");
+        let segments: Vec<String> = normalized
+            .split('/')
+            .map(|seg| {
+                folded(&spelling(seg))
+                    .trim_start_matches(|c: char| c.is_whitespace() || c.is_control())
+                    .trim_end_matches(|c: char| c.is_whitespace() || c == '.' || c.is_control())
+                    .to_string()
+            })
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        if segments
+            .windows(2)
+            .any(|pair| pair[0] == ".config" && matches!(pair[1].as_str(), "git" | "opencode"))
+        {
+            return true;
         }
-    }
-
-    // 2. String-based check for raw strings, prefixes, suffixes, and substring patterns
-    let s_raw = folded(&path.to_string_lossy()).replace('\\', "/");
-    let s = s_raw.trim_end_matches([' ', '.']);
-    s == "moat.toml"
-        || s == "fence.toml"
-        || s == ".git"
-        || s.starts_with(".git/")
-        || s.ends_with("/.git")
-        || s.contains("/.git/")
-        || s == ".vscode"
-        || s.starts_with(".vscode/")
-        || s.ends_with("/.vscode")
-        || s.contains("/.vscode/")
-        || s == ".github"
-        || s.starts_with(".github/")
-        || s.ends_with("/.github")
-        || s.contains("/.github/")
-        || s == ".env"
-        || s.starts_with(".env.")
-        || s.starts_with(".env/")
-        || s.ends_with("/.env")
-        || s.contains("/.env.")
-        || s.contains("/.env/")
-        || s == ".ssh"
-        || s.starts_with(".ssh/")
-        || s.ends_with("/.ssh")
-        || s.contains("/.ssh/")
-        || s == ".aws"
-        || s.starts_with(".aws/")
-        || s.ends_with("/.aws")
-        || s.contains("/.aws/")
-        || s == "id_rsa"
-        || s.ends_with("/id_rsa")
-        || s == "id_ed25519"
-        || s.ends_with("/id_ed25519")
-        || s == "id_ecdsa"
-        || s.ends_with("/id_ecdsa")
-        || s == "authorized_keys"
-        || s.ends_with("/authorized_keys")
-        || s == "known_hosts"
-        || s.ends_with("/known_hosts")
-        || s == ".gitmodules"
-        || s.ends_with("/.gitmodules")
-        || s == ".gitconfig"
-        || s.ends_with("/.gitconfig")
+        segments.iter().any(|seg| {
+            let s = seg.as_str();
+            s == ".git"
+                || s == ".vscode"
+                || s == ".github"
+                || s == ".ssh"
+                || s == ".aws"
+                || s == "moat.toml"
+                || s == "fence.toml"
+                || s == ".gitmodules"
+                || s == ".gitconfig"
+                || s == "id_rsa"
+                || s == "id_ed25519"
+                || s == "id_ecdsa"
+                || s == "authorized_keys"
+                || s == "known_hosts"
+                || s == ".env"
+                || s.starts_with(".env.")
+                || PROTECTED_AGENT_SETTINGS.contains(&s)
+        })
+    };
+    raw_check(&raw) || (decoded != raw && raw_check(&decoded))
 }
 
 /// Exact tool names of `@modelcontextprotocol/server-filesystem` (2.3.0). A call to one of these with

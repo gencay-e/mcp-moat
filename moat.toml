@@ -79,6 +79,21 @@ hidden_tools = []
 # of your server here (exact match), for example a vendor extension.
 # allowed_methods = ["x/vendor_method"]
 
+# Mask long Base64 runs as possible secrets. Off by default, see SECURITY.md.
+# dlp_base64_heuristic = false
+
+# Environment scrubbing (default: remove credential, GIT_*, and runtime-injection variables).
+# scrub_env = true
+# pass_env = []
+# clear_env = false
+
+# Extra argument names that hold paths or commands in custom tools.
+# custom_path_keys = []
+# custom_command_keys = []
+
+# Files and folders that no call may read or change ('*' matches any characters).
+# blocked_files = [".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*"]
+
 # ==============================================================================
 # Server Profiles & Presets
 # Preconfigured security profiles can be invoked via CLI `--preset <name>`

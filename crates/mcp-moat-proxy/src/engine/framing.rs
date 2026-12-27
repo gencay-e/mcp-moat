@@ -2,6 +2,35 @@
 use super::*;
 
 pub(super) const MAX_FRAME_LIMIT: usize = 16 * 1024 * 1024; // 16 MB Frame-Limit
+/// Total queued bytes budget (64 MiB measured in 1 KiB units) across proxy lanes & approvals.
+pub(super) const QUEUE_BUDGET_KIB: u32 = 64 * 1024;
+
+pub(super) struct QueuedLine {
+    pub line: String,
+    pub _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+pub(super) fn line_cost_kib(bytes: usize) -> u32 {
+    let kib = bytes.div_ceil(1024).max(1);
+    u32::try_from(kib.min(QUEUE_BUDGET_KIB as usize)).unwrap_or(QUEUE_BUDGET_KIB)
+}
+
+/// Some servers and clients (Python `str.splitlines()`) also end a line at CR or a Unicode line
+/// separator and would read part of a message as a second one. CR is only blank space in JSON; the
+/// others are part of a text, so they are escaped and keep their meaning.
+pub(super) fn normalize_line_breaks(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        match c {
+            '\r' => out.push(' '),
+            '\u{0085}' => out.push_str("\\u0085"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
 
 /// Returns the three piped child handles, or an error naming the missing one.
 pub(super) fn require_child_pipes<I, O, E>(
@@ -57,15 +86,15 @@ pub(super) fn get_exit_code(status: std::process::ExitStatus) -> i32 {
 /// Writes queued lines to the child's stdin; the priority lane (pings) goes first.
 pub(super) async fn write_child_stdin(
     child_stdin: tokio::process::ChildStdin,
-    mut priority_rx: tokio::sync::mpsc::Receiver<String>,
-    mut normal_rx: tokio::sync::mpsc::Receiver<String>,
+    mut priority_rx: tokio::sync::mpsc::Receiver<QueuedLine>,
+    mut normal_rx: tokio::sync::mpsc::Receiver<QueuedLine>,
 ) {
     let mut writer = child_stdin;
     loop {
         tokio::select! {
             biased;
-            Some(line) = priority_rx.recv() => {
-                if let Err(e) = writer.write_all(line.as_bytes()).await {
+            Some(item) = priority_rx.recv() => {
+                if let Err(e) = writer.write_all(item.line.as_bytes()).await {
                     debug!("Failed writing priority ping to child stdin: {}", e);
                     break;
                 }
@@ -74,8 +103,8 @@ pub(super) async fn write_child_stdin(
                     break;
                 }
             }
-            Some(line) = normal_rx.recv() => {
-                if let Err(e) = writer.write_all(line.as_bytes()).await {
+            Some(item) = normal_rx.recv() => {
+                if let Err(e) = writer.write_all(item.line.as_bytes()).await {
                     debug!("Failed writing normal line to child stdin: {}", e);
                     break;
                 }

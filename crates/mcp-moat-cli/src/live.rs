@@ -5,14 +5,17 @@
 //! a `DiscoverResult` or an `UnsupportedProtocolVersionError` (-32022) identifies a modern server,
 //! any other error or no answer identifies a handshake-based (legacy) server.
 use anyhow::{bail, Context, Result};
+use mcp_moat_tty::display_safe;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, Lines};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MODERN_VERSION: &str = "2026-07-28";
 /// Handshake-based revisions codegen can speak, newest first.
 pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -57,12 +60,57 @@ async fn send(stdin: &mut (impl AsyncWrite + Unpin), message: &Value) -> Result<
     Ok(())
 }
 
+fn safe(text: &str) -> String {
+    display_safe(text, false)
+}
+
+/// Reads a single UTF-8-lossy line bounded by `MAX_LINE_BYTES` (never OOMs on unbounded stdout).
+async fn read_bounded_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos > MAX_LINE_BYTES {
+                reader.consume(pos + 1);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Server stdout line exceeded 16 MB limit",
+                ));
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let take = available.len();
+        if buf.len() + take > MAX_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Server stdout line exceeded 16 MB limit",
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(take);
+    }
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
 /// Reads lines until a response (not a request) with one of `ids` arrives; `None` at EOF.
 pub async fn read_response(
-    reader: &mut Lines<impl AsyncBufRead + Unpin>,
+    reader: &mut (impl AsyncBufRead + Unpin),
     ids: &[i64],
 ) -> std::io::Result<Option<Value>> {
-    while let Some(line) = reader.next_line().await? {
+    while let Some(line) = read_bounded_line(reader).await? {
         let Ok(response) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -82,8 +130,8 @@ fn pick_version(supported: &[&str], cmd: &str) -> Result<Probe> {
         Some(version) => Ok(Probe::Legacy(version)),
         None => bail!(
             "MCP server '{}' supports protocol versions {:?}; moat codegen supports {} and {:?}",
-            cmd,
-            supported,
+            safe(cmd),
+            supported.iter().map(|s| safe(s)).collect::<Vec<_>>(),
             MODERN_VERSION,
             LEGACY_VERSIONS
         ),
@@ -120,8 +168,8 @@ fn check_result_type(result: &Value, cmd: &str, method: &str) -> Result<()> {
         None | Some("complete") => Ok(()),
         Some(other) => bail!(
             "MCP server '{}' returned unsupported resultType '{}' for {}",
-            cmd,
-            other,
+            safe(cmd),
+            safe(other),
             method
         ),
     }
@@ -131,7 +179,7 @@ fn check_result_type(result: &Value, cmd: &str, method: &str) -> Result<()> {
 /// identifies a modern server still wins (slow-starting modern servers miss the probe timeout).
 async fn initialize(
     stdin: &mut (impl AsyncWrite + Unpin),
-    reader: &mut Lines<impl AsyncBufRead + Unpin>,
+    reader: &mut (impl AsyncBufRead + Unpin),
     cmd: &str,
     version: &'static str,
     watch_discover: bool,
@@ -193,7 +241,8 @@ async fn initialize(
                 .with_context(|| {
                     format!(
                         "MCP server '{}' negotiated unsupported protocol version '{}'",
-                        cmd, answer
+                        safe(cmd),
+                        safe(answer)
                     )
                 })?,
             None => {
@@ -215,7 +264,7 @@ async fn initialize(
 
 async fn list_tools(
     stdin: &mut (impl AsyncWrite + Unpin),
-    reader: &mut Lines<impl AsyncBufRead + Unpin>,
+    reader: &mut (impl AsyncBufRead + Unpin),
     cmd: &str,
     era: Era,
 ) -> Result<Value> {
@@ -243,9 +292,9 @@ async fn list_tools(
         if let Some(err) = response.get("error") {
             bail!(
                 "MCP server '{}' returned error on tools/list page {}: {}",
-                cmd,
+                safe(cmd),
                 page,
-                err
+                safe(&err.to_string())
             );
         }
         let result = response
@@ -276,7 +325,11 @@ async fn list_tools(
         {
             Some(next) => {
                 if !seen_cursors.insert(next.to_string()) {
-                    bail!("MCP server '{}' repeated pagination cursor '{}'", cmd, next);
+                    bail!(
+                        "MCP server '{}' repeated pagination cursor '{}'",
+                        safe(cmd),
+                        safe(next)
+                    );
                 }
                 cursor = Some(next.to_string());
             }
@@ -293,7 +346,7 @@ async fn list_tools(
 /// Detects the server's protocol era, then collects every `tools/list` page.
 pub async fn fetch_tools(
     stdin: &mut (impl AsyncWrite + Unpin),
-    reader: &mut Lines<impl AsyncBufRead + Unpin>,
+    reader: &mut (impl AsyncBufRead + Unpin),
     cmd: &str,
 ) -> Result<Value> {
     let discover = json!({
@@ -363,7 +416,7 @@ mod tests {
 
         let (mut client_write, server_read) = tokio::io::duplex(4096);
         let (mut server_write, client_read) = tokio::io::duplex(4096);
-        let mut client_lines = BufReader::new(client_read).lines();
+        let mut client_lines = BufReader::new(client_read);
 
         let server = tokio::spawn(async move {
             let mut srv_lines = BufReader::new(server_read).lines();
@@ -429,7 +482,7 @@ mod tests {
 
         let (mut client_write, server_read) = tokio::io::duplex(4096);
         let (mut server_write, client_read) = tokio::io::duplex(4096);
-        let mut client_lines = BufReader::new(client_read).lines();
+        let mut client_lines = BufReader::new(client_read);
 
         let server = tokio::spawn(async move {
             let mut srv_lines = BufReader::new(server_read).lines();

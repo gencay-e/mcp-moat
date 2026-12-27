@@ -228,6 +228,9 @@ impl Case {
             PathArg::NoneExempt | PathArg::NoneNotExempt => {}
             PathArg::InJail => {
                 args.insert("path".into(), json!(jail.join("a.txt").to_string_lossy()));
+                if self.tool.preset == Some("git") {
+                    args.insert("repo_path".into(), json!(jail.to_string_lossy()));
+                }
             }
             PathArg::OutOfJail => {
                 args.insert("path".into(), json!("/etc/passwd"));
@@ -237,6 +240,9 @@ impl Case {
                     "path".into(),
                     json!(jail.join(".git").join("config").to_string_lossy()),
                 );
+                if self.tool.preset == Some("git") {
+                    args.insert("repo_path".into(), json!(jail.to_string_lossy()));
+                }
             }
         }
         match self.cmd {
@@ -261,6 +267,10 @@ pub fn expected(c: &Case) -> Exp {
 
     // 1. a path outside the jail
     if c.path == PathArg::OutOfJail {
+        return Exp::Block;
+    }
+    // 2a. a git tool without a repository path when cwd is outside the jail
+    if c.tool.preset == Some("git") && !c.has_path() {
         return Exp::Block;
     }
     // 2. a file tool needs a path unless it is exempted

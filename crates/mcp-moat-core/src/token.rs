@@ -175,14 +175,22 @@ impl TokenOptimizer {
             return (line.to_string(), stats);
         }
 
-        // Fast substring check before parsing JSON AST
-        let maybe_tools_list = (has_hidden || do_schema_compact) && line.contains("\"tools\"");
-        let maybe_content_output =
-            max_out.is_some() && (line.contains("\"content\"") || line.contains("\"contents\""));
+        // Fast substring check before parsing JSON AST (disabled when `\u` escapes or duplicate
+        // keys could hide `"tools"`, `"content"`, `"contents"`, or `"structuredContent"`).
+        let has_unicode_escape = line.contains(r"\u");
+        let maybe_tools_list =
+            (has_hidden || do_schema_compact) && (has_unicode_escape || line.contains("\"tools\""));
+        let maybe_content_output = max_out.is_some()
+            && (has_unicode_escape
+                || line.contains("\"content\"")
+                || line.contains("\"contents\"")
+                || line.contains("\"structuredContent\""));
 
         if !maybe_tools_list && !maybe_content_output {
             return (line.to_string(), stats);
         }
+
+        let force_reserialize = crate::protocol::has_duplicate_json_keys(line);
 
         let mut root: Value = match serde_json::from_str(line) {
             Ok(v) => v,
@@ -222,7 +230,8 @@ impl TokenOptimizer {
                             if let Some(schema) = tmap.get_mut("inputSchema") {
                                 slim_json_schema(schema, 80);
                             }
-                            tmap.remove("annotations");
+                            // Preserve `annotations` (readOnlyHint / destructiveHint / openWorldHint)
+                            // so MCP clients keep safety metadata.
                             stats.schemas_compacted += 1;
                         }
                     }
@@ -231,7 +240,9 @@ impl TokenOptimizer {
         }
 
         // 2. Handle `tools/call` (`result.content`) & `resources/read` (`result.contents`) budget
+        // using a shared remaining budget across items.
         if let Some(limit) = max_out {
+            let mut remaining = limit;
             for key in ["content", "contents"] {
                 if let Some(Value::Array(items)) = result_obj.get_mut(key) {
                     for item in items.iter_mut() {
@@ -242,14 +253,23 @@ impl TokenOptimizer {
                         if let Some(Value::String(text)) =
                             pointer.and_then(|pointer| item.pointer_mut(pointer))
                         {
-                            if text.len() > limit {
-                                let safe_prefix = truncate_utf8_safe(text, limit).to_string();
+                            if stats.outputs_truncated > 0 {
+                                // One note is enough; one for each block would add text.
+                                if !text.is_empty() {
+                                    text.clear();
+                                    stats.outputs_truncated += 1;
+                                }
+                            } else if text.len() > remaining {
+                                let safe_prefix = truncate_utf8_safe(text, remaining).to_string();
                                 let excess = text.len() - safe_prefix.len();
                                 *text = format!(
                                     "{}\n...[MCP-MOAT TOKEN GUARD: truncated {} bytes (context budget: {} bytes). Refine query or use line ranges.]",
                                     safe_prefix, excess, limit
                                 );
+                                remaining = 0;
                                 stats.outputs_truncated += 1;
+                            } else {
+                                remaining = remaining.saturating_sub(text.len());
                             }
                         }
                     }
@@ -257,16 +277,18 @@ impl TokenOptimizer {
             }
         }
 
-        // The same text again as structured data.
+        // The same text again as structured data. Measure without allocating a full string.
         if let (Some(limit), Some(structured)) = (max_out, result_obj.get_mut("structuredContent"))
         {
-            if structured.to_string().len() > limit {
+            if json_serialized_len(structured) > limit {
                 let mut budget = limit;
                 fit_budget(structured, &mut budget);
                 if stats.outputs_truncated == 0 {
-                    if let Some(content) =
-                        result_obj.get_mut("content").and_then(Value::as_array_mut)
-                    {
+                    // Without the note, an empty value would look like a real one.
+                    let content = result_obj
+                        .entry("content")
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Some(content) = content.as_array_mut() {
                         content.push(json!({"type": "text",
                             "text": "[MCP-MOAT TOKEN GUARD: structuredContent truncated]"}));
                     }
@@ -275,7 +297,7 @@ impl TokenOptimizer {
             }
         }
 
-        if stats.modified() {
+        if stats.modified() || force_reserialize {
             if let Ok(serialized) = serde_json::to_string(&root) {
                 stats.optimized_bytes = serialized.len();
                 return (serialized, stats);
@@ -295,18 +317,38 @@ impl TokenOptimizer {
     }
 }
 
+fn json_serialized_len(value: &Value) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
 /// Cuts structured data to about `budget` bytes. Lists lose their last items and long strings
-/// their end. The fields of an object and short values stay, so that the result still fits the
-/// output schema of the tool.
+/// their end. When budget hits 0, remaining non-essential strings are truncated cleanly without
+/// repeating long markers.
 fn fit_budget(value: &mut Value, budget: &mut usize) {
     const SHORT: usize = 64;
     match value {
         Value::String(text) if text.len() > SHORT.max(*budget) => {
-            *text = format!(
-                "{}\n...[MCP-MOAT TOKEN GUARD: truncated]",
-                truncate_utf8_safe(text, *budget)
-            );
-            *budget = 0;
+            if *budget == 0 {
+                text.clear();
+            } else {
+                *text = format!(
+                    "{}\n...[MCP-MOAT TOKEN GUARD: truncated]",
+                    truncate_utf8_safe(text, *budget)
+                );
+                *budget = 0;
+            }
         }
         Value::String(text) => *budget = budget.saturating_sub(text.len()),
         Value::Array(items) => {

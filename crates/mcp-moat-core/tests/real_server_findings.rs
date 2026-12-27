@@ -7,7 +7,8 @@ use std::path::PathBuf;
 fn jail() -> PathBuf {
     let p = std::env::temp_dir().join("mcp-moat-real-server-jail");
     // git tools refuse a repository path that does not exist
-    std::fs::create_dir_all(p.join("repo")).unwrap();
+    std::fs::create_dir_all(p.join("repo/.git")).unwrap();
+    std::fs::write(p.join("repo/.git/HEAD"), "ref: refs/heads/main").unwrap();
     let c = p.canonicalize().unwrap();
     let s = c.to_string_lossy();
     PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))

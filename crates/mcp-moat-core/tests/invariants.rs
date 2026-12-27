@@ -25,9 +25,11 @@ use std::path::PathBuf;
 
 fn jail() -> PathBuf {
     let p = std::env::temp_dir().join("mcp-moat-invariants-jail");
-    for d in ["sub", "repo", ".git", ".ssh"] {
+    for d in ["sub", "repo/.git", ".git", ".ssh"] {
         std::fs::create_dir_all(p.join(d)).unwrap();
     }
+    std::fs::write(p.join("repo/.git/HEAD"), "ref: refs/heads/main").unwrap();
+    std::fs::write(p.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     // git tools refuse a repository path that does not exist
     for f in ["a.txt", ".git/config"] {
         std::fs::write(p.join(f), "").unwrap();
@@ -941,7 +943,18 @@ fn table(preset: &str) -> Vec<Row> {
                 json!({"repo_path": jp("repo"), "files": ["../../etc/passwd"]}),
                 "block",
             ),
-            row("git_init", json!({"repo_path": jp("repo")}), "block"),
+            row("git_init", json!({"repo_path": jp("repo")}), "ask"),
+            row("git_clone", json!({"repo_path": jp("repo")}), "ask"),
+            row("git_config", json!({"repo_path": jp("repo")}), "ask"),
+            row("git_apply", json!({"repo_path": jp("repo")}), "ask"),
+            row("git_archive", json!({"repo_path": jp("repo")}), "ask"),
+            row("git_clean", json!({"repo_path": jp("repo")}), "ask"),
+            row("git_stash", json!({"repo_path": jp("repo")}), "ask"),
+            row("git_tag", json!({"repo_path": jp("repo")}), "ask"),
+            row("git_rebase", json!({"repo_path": jp("repo")}), "ask"),
+            row("git_cherry_pick", json!({"repo_path": jp("repo")}), "ask"),
+            row("git_revert", json!({"repo_path": jp("repo")}), "ask"),
+            row("git_pull", json!({"repo_path": jp("repo")}), "ask"),
         ],
         "fetch" => vec![
             row(
@@ -1355,13 +1368,17 @@ fn property_path_outside_jail_is_always_block() {
     for (label, base) in property_configs() {
         // Variants in which every generated tool name is listed as allowed, as non-file tool or as
         // modifying tool: no configuration may turn an outside path into anything but Block.
+        let non_empty_names: Vec<String> =
+            names.iter().filter(|n| !n.is_empty()).cloned().collect();
         let mut listed = base.clone();
-        listed.always_allow_tools.extend(names.clone());
+        listed.always_allow_tools.extend(non_empty_names.clone());
         let mut non_file = base.clone();
-        non_file.non_file_tools.extend(names.clone());
-        non_file.custom_always_allow_tools.extend(names.clone());
+        non_file.non_file_tools.extend(non_empty_names.clone());
+        non_file
+            .custom_always_allow_tools
+            .extend(non_empty_names.clone());
         let mut modifying = base.clone();
-        modifying.custom_modifying_tools.extend(names.clone());
+        modifying.custom_modifying_tools.extend(non_empty_names);
         let engines: Vec<PolicyEngine> = [base, listed, non_file, modifying]
             .into_iter()
             .map(|c| PolicyEngine::new(c).unwrap())
@@ -1434,10 +1451,14 @@ fn property_unauthorized_tool_is_never_allow() {
     let mut checked = 0usize;
     for (label, base) in property_configs() {
         // classification and the non-file exemption must never authorize
+        let non_empty_names: Vec<String> =
+            names.iter().filter(|n| !n.is_empty()).cloned().collect();
         let mut modifying = base.clone();
-        modifying.custom_modifying_tools.extend(names.clone());
+        modifying
+            .custom_modifying_tools
+            .extend(non_empty_names.clone());
         let mut non_file = base.clone();
-        non_file.non_file_tools.extend(names.clone());
+        non_file.non_file_tools.extend(non_empty_names);
         let engines: Vec<PolicyEngine> = [base, modifying, non_file]
             .into_iter()
             .map(|c| PolicyEngine::new(c).unwrap())

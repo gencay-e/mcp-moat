@@ -20,8 +20,9 @@ pub use policy::{
     PresetConfig,
 };
 pub use protocol::{
-    completion_arguments, id_of_long_message, is_client_response, parse_client_message,
-    parse_file_uri_to_path, repair_surrogates, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
+    completion_arguments, has_duplicate_json_keys, id_of_long_message, is_client_response,
+    parse_client_message, parse_completion_request, parse_file_uri_to_path, repair_numbers,
+    repair_surrogates, CompletionCheck, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
     ResourceParams, ToolCallParams,
 };
 pub use token::{TokenOptimizationStats, TokenOptimizer};

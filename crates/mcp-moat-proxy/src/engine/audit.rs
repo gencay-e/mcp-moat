@@ -17,16 +17,53 @@ pub(super) type AuditLogger = Arc<
         + Sync,
 >;
 
-fn ends_without_newline(path: &std::path::Path) -> bool {
+const MAX_AUDIT_PAYLOAD_BYTES: usize = 4096;
+
+fn truncate_audit_payload(mut text: String) -> String {
+    if text.len() <= MAX_AUDIT_PAYLOAD_BYTES {
+        return text;
+    }
+    let mut end = MAX_AUDIT_PAYLOAD_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("...[truncated]");
+    text
+}
+
+fn file_ends_without_newline(file: &mut std::fs::File) -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    let last_byte = || -> std::io::Result<u8> {
-        let mut file = std::fs::File::open(path)?;
+    let mut last_byte = || -> std::io::Result<u8> {
+        let len = file.seek(SeekFrom::End(0))?;
+        if len == 0 {
+            return Ok(b'\n');
+        }
         file.seek(SeekFrom::End(-1))?;
         let mut last = [0];
         file.read_exact(&mut last)?;
         Ok(last[0])
     };
     last_byte().is_ok_and(|last| last != b'\n')
+}
+
+fn open_audit_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing to follow symlink at audit log path",
+            ));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
 }
 
 pub(super) fn logger(
@@ -69,7 +106,10 @@ pub(super) fn logger(
                     AuditLevel::DecisionsOnly => decision.is_some(),
                     AuditLevel::ViolationsOnly => {
                         decision.as_ref().map(|d| d.is_violation()).unwrap_or(false)
-                            || operator_decision.as_deref() == Some("Deny")
+                            || matches!(
+                                operator_decision.as_deref(),
+                                Some("Deny" | "MonitorForwarded" | "MonitorBypass")
+                            )
                             || dlp_redactions.unwrap_or(0) > 0
                     }
                 };
@@ -80,7 +120,7 @@ pub(super) fn logger(
 
             let dlp_payload = raw_payload.map(|p| {
                 let (sanitized, _) = dlp_ref.sanitize_line(&p);
-                sanitized
+                truncate_audit_payload(sanitized)
             });
 
             // Sanitize decision contents (Block reason, AskOperator summary) to prevent leaking secrets in audit log
@@ -141,11 +181,7 @@ pub(super) fn logger(
                     return false;
                 }
             };
-            let mut file = match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
+            let mut file = match open_audit_file(&path) {
                 Ok(file) => file,
                 Err(e) => {
                     error!("Audit log could not be opened: {}", e);
@@ -154,7 +190,8 @@ pub(super) fn logger(
                 }
             };
             // A full disk or a crash can leave half a record. It keeps its own line.
-            let start = if ends_without_newline(&path) {
+            // Check on the same open file handle to prevent symlink-swap TOCTOU.
+            let start = if file_ends_without_newline(&mut file) {
                 "\n"
             } else {
                 ""
@@ -181,10 +218,14 @@ mod tests {
     #[test]
     fn finds_half_a_record_at_the_end() {
         let path = std::env::temp_dir().join(format!("moat-half-record-{}", std::process::id()));
-        assert!(!super::ends_without_newline(&path));
         for (content, expected) in [("", false), ("{}\n", false), ("{}\n{\"a", true)] {
             std::fs::write(&path, content).unwrap();
-            assert_eq!(super::ends_without_newline(&path), expected, "{content}");
+            let mut file = super::open_audit_file(&path).unwrap();
+            assert_eq!(
+                super::file_ends_without_newline(&mut file),
+                expected,
+                "{content}"
+            );
         }
         std::fs::remove_file(&path).unwrap();
     }

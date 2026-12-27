@@ -6,6 +6,8 @@ use serde_json::Value;
 /// which can be cut off, and the note about cut output.
 pub(crate) const MARKER: &str = "[MCP-MOAT";
 
+const PLACEHOLDER: &str = "[MCP-MOAT-REDACTED-SECRET]";
+
 pub struct DlpEngine {
     patterns: Vec<Regex>,
     keywords: AhoCorasick,
@@ -20,9 +22,9 @@ impl DlpEngine {
             // Private Keys (PKCS#1, PKCS#8, OpenSSH, PGP, etc.) - non-capturing group
             Regex::new(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----").unwrap(),
             // Only the beginning (`head`): the marker, headers such as `Proc-Type:` and Base64 lines
-            Regex::new(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----\s+(?:[A-Za-z-]+: [^\n]*\s+)*(?:[A-Za-z0-9+/=]{16,}(?:\s+|\z))+(?:[A-Za-z0-9+/=]+\z)?").unwrap(),
+            Regex::new(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----(?:\s|\\n)+(?:[A-Za-z-]+: [^\n]*?(?:\s|\\n)+)*(?:[A-Za-z0-9+/=]{16,}(?:(?:\s|\\n)+|\z))+(?:[A-Za-z0-9+/=]+\z)?").unwrap(),
             // Only the end (`tail`)
-            Regex::new(r"(?:[A-Za-z0-9+/=]{16,}\s+)*[A-Za-z0-9+/=]+\s+-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----").unwrap(),
+            Regex::new(r"(?:[A-Za-z0-9+/=]{16,}(?:\s|\\n)+)*[A-Za-z0-9+/=]+(?:\s|\\n)+-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----").unwrap(),
             // AWS Access Key ID, including temporary session credentials (ASIA...)
             Regex::new(r"(?:\b|\\[nrt])(AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b").unwrap(),
             // GitHub Personal Access Token
@@ -58,22 +60,38 @@ impl DlpEngine {
             Regex::new(r"(?:\b|\\[nrt])glpat-[0-9a-zA-Z_-]{20,}\b").unwrap(),
             // NPM Access Tokens (npm_...)
             Regex::new(r"(?:\b|\\[nrt])npm_[0-9a-zA-Z]{32,36}\b").unwrap(),
-            // PyPI API Tokens (pypi-...)
-            Regex::new(r"(?:\b|\\[nrt])pypi-AgEIcHlwaS5vcmc[0-9a-zA-Z-_]{50,}\b").unwrap(),
-            // Bearer authorization tokens
-            Regex::new(r"(?i)(?:\b|\\[nrt])Bearer\s+[a-zA-Z0-9_\-\.]{25,}\b").unwrap(),
+            // PyPI and TestPyPI API Tokens (pypi-...)
+            Regex::new(r"(?:\b|\\[nrt])pypi-AgE[IN][0-9a-zA-Z-_]{50,}\b").unwrap(),
+            // GitLab deploy, runner, OAuth, and project tokens
+            Regex::new(r"(?:\b|\\[nrt])(?:gldt|glrt|gloas|glptt)-[0-9a-zA-Z_-]{20,}\b").unwrap(),
+            // Stripe webhook secrets, GCP OAuth tokens, Slack app tokens & webhooks
+            Regex::new(r"(?:\b|\\[nrt])whsec_[A-Za-z0-9]{24,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])ya29\.[A-Za-z0-9_-]{20,}").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])xapp-[0-9A-Za-z-]{24,}\b").unwrap(),
+            Regex::new(r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+").unwrap(),
+            // Azure Storage AccountKey
+            Regex::new(r#"(?i)(?:\b|\\[nrt])AccountKey=(?P<val>[A-Za-z0-9+/=]{40,})(?:\\*['"]|\\[nrt]|[\s,;&)}\]]|\z)"#).unwrap(),
+            // Bearer tokens, also with Base64 `+/=`
+            Regex::new(r#"(?i)(?:\b|\\[nrt])Bearer\s+(?P<val>[a-zA-Z0-9_\-\.+/=]{25,})"#).unwrap(),
+            Regex::new(r#"(?i)authorization(?:\\*['"])?[ \t]*[:=,]?[ \t]*(?:\\*['"`])?Basic[ \t]+(?P<basic>)(?P<val>[A-Za-z0-9+/=]{8,})(?:\\*['"]|\\[nrt]|[\s,;&)}\]]|\z)"#).unwrap(),
+            // `.npmrc`: `//registry/:_authToken=...`. Only with `/:`, `_auth = ...` is ordinary code.
+            Regex::new(r#"/:_(?:authToken|auth|password)[ \t]*=[ \t]*(?:\\*['"])?(?P<val>[A-Za-z0-9+/=_.~-]{8,})(?:\\*['"]|\\[nrt]|[\s,;&)}\]]|\z)"#).unwrap(),
             // Generic Password/Secret assignments in env style with named capture groups. `keep`
             // finds paging tokens first, without their value, so that the scan goes on there.
             Regex::new(
-                r#"(?i)(?P<esc>\b|\\[nrt])(?:(?P<keep>(?:progress|(?:(?:next|prev|previous)[_-]?)?page|next|(?:next[_-]?)?(?:continuation|sync))[_-]?token['"]?\s*[:=])|(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|passwd|password)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>['"]?\]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<vq>['"]?)(?P<val>[^\s'"]{8,})(?P<vq2>['"]?))"#,
+                r#"(?i)(?P<esc>\b|\\[nrt])(?:(?P<keep>(?:progress|(?:(?:next|prev|previous)[_-]?)?page|next|(?:next[_-]?)?(?:continuation|sync))[_-]?token['"]?\s*[:=])|(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|pass[_-]?word|passwd)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>['"]?\]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<vq>['"]?)(?P<val>[^\s'"]{8,})(?P<vq2>['"]?))"#,
             ).unwrap(),
             // The same inside a string that is escaped once more, such as code in a notebook file or
             // in a JSON text: `password = \"...\"`
             Regex::new(
-                r#"(?i)(?P<esc>\b|\\[nrt])(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|passwd|password)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>(?:\\*['"])?\]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<vq>\\+["'])(?P<val>[^\s'"\\]{8,})(?P<vq2>(?:\\+["'])?)"#,
+                r#"(?i)(?P<esc>\b|\\[nrt])(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|pass[_-]?word|passwd)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>(?:\\*['"])?\]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<vq>\\+["'])(?P<val>[^\s'"\\]{8,})(?P<vq2>(?:\\+["'])?)"#,
             ).unwrap(),
             // `SMTP_PASS=...`, `DB_PWD=...`; upper case only, `render_pass` is ordinary code
             Regex::new(r#"(?:\b|\\[nrt])(?P<env>[A-Z0-9_]*_(?:PASS|PWD))=['"]?(?P<val>[^\s'"/][^\s'"]{5,})"#).unwrap(),
+            // `PGPASSWORD=...`, `TOKEN=...`: the whole word in upper case and without blanks, as in a
+            // shell. `token = nextToken` and `token=oauth2_token` are ordinary code.
+            Regex::new(r#"(?:\b|\\[nrt])(?P<env>PGPASSWORD)=(?:\\*['"])?(?P<val>[^\s'"\\,;&)}\]]{6,})(?:\\*['"]|\\[nrt]|[\s,;&)}\]]|\z)"#).unwrap(),
+            Regex::new(r#"(?:\b|\\[nrt])(?P<bare>TOKEN|SECRET)=(?:\\*['"])?(?P<val>[A-Za-z0-9+/=_.~!@#^*-]{6,})(?:\\*['"]|\\[nrt]|[\s,;&)}\]]|\z)"#).unwrap(),
             // Password in a connection string: scheme://user:password@host
             Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s:/@'"]*:(?P<val>[^\s/@'"]{3,})@"#).unwrap(),
             // Mistral API keys: 32 alphanumeric characters without a prefix, gated by "mistral" context
@@ -113,6 +131,7 @@ impl DlpEngine {
             "sk-admin-",
             "pplx-",
             "pa-",
+            "al-",
             "co_",
             "cohere",
             "mistral",
@@ -120,9 +139,19 @@ impl DlpEngine {
             "hf_",
             "gsk_",
             "glpat-",
+            "gldt-",
+            "glrt-",
+            "gloas-",
+            "glptt-",
             "npm_",
             "pypi-",
+            "whsec_",
+            "ya29.",
+            "xapp-",
+            "hooks.slack.com",
+            "AccountKey",
             "Bearer",
+            "Basic ",
             "xoxb-",
             "xoxp-",
             "xoxa-",
@@ -143,7 +172,11 @@ impl DlpEngine {
             "access_token",
             "session_token",
             "passwd",
+            "pass_word",
+            "pass-word",
             "private_key",
+            "private-key",
+            "privatekey",
             "token",
             "tokens",
             "auth",
@@ -239,8 +272,11 @@ impl DlpEngine {
         let mut redaction_count = 0;
 
         for pattern in &self.patterns {
-            let replaced = pattern.replace_all(&sanitized, |caps: &regex::Captures| {
+            let replaced = replace_up_to_value(pattern, &sanitized, |caps: &regex::Captures| {
                 if caps.name("keep").is_some() {
+                    return caps[0].to_string();
+                }
+                if caps.name("val").is_some_and(|val| is_masked(val.as_str())) {
                     return caps[0].to_string();
                 }
                 if let (Some(key), Some(sep)) = (caps.name("key"), caps.name("sep")) {
@@ -290,7 +326,21 @@ impl DlpEngine {
                     let is_commit = caps.name("aws").is_some()
                         && val.as_str().bytes().all(|b| b.is_ascii_hexdigit())
                         && !caps[0].to_ascii_lowercase().contains("secret");
-                    if is_code || is_commit {
+                    // `Authorization: Basic authentication` is text.
+                    let is_word = caps.name("basic").is_some()
+                        && val.as_str()[1..].bytes().all(|b| b.is_ascii_lowercase());
+                    // `TOKEN=your_token` and `SECRET=settings.secret` are labels, not secrets,
+                    // unless they look like a long mixed-case alpha secret (`CorrectHorse...`).
+                    let v = val.as_str();
+                    let is_mixed_alpha_secret = v.len() >= 16
+                        && !v.contains(['.', '_'])
+                        && v.bytes().any(|b| b.is_ascii_uppercase())
+                        && v.bytes().any(|b| b.is_ascii_lowercase())
+                        && v.bytes().all(|b| b.is_ascii_alphabetic());
+                    let is_label = caps.name("bare").is_some()
+                        && !v.bytes().any(|b| b.is_ascii_digit())
+                        && !is_mixed_alpha_secret;
+                    if is_code || is_commit || is_word || is_label {
                         return caps[0].to_string();
                     }
                     // Context-gated patterns (e.g. Mistral) only replace the value span.
@@ -304,7 +354,9 @@ impl DlpEngine {
                         &text[..start],
                         &text[end..]
                     )
-                } else if caps[0].contains("-") && is_slug(&caps[0]) {
+                } else if caps[0].contains('-')
+                    && (is_slug(&caps[0]) || is_benign_al_slug(&caps[0]))
+                {
                     caps[0].to_string()
                 } else {
                     redaction_count += 1;
@@ -421,9 +473,17 @@ impl DlpEngine {
                         total += k_count;
                     }
                 }
+                let mut suffixes = std::collections::HashMap::<String, usize>::new();
                 for (old_k, new_k) in renames {
                     if let Some(val) = map.remove(&old_k) {
-                        map.insert(new_k, val);
+                        let mut target_key = new_k.clone();
+                        // Counted on per name: thousands of masked keys can have the same one.
+                        let suffix = suffixes.entry(new_k.clone()).or_insert(2);
+                        while map.contains_key(&target_key) {
+                            target_key = format!("{new_k}_{suffix}");
+                            *suffix += 1;
+                        }
+                        map.insert(target_key, val);
                     }
                 }
                 total
@@ -467,9 +527,54 @@ fn is_slug(text: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || matches!(b, b'-' | b'_'))
 }
 
-/// `{user}`, `${DB_PASS}`, `#{pw}`, `<password>` or `$DB_PASS` in a connection string.
+/// True if `value` is the placeholder and nothing else. Text behind it can be a part of the secret.
+/// Some patterns end a value before `]`.
+fn is_masked(value: &str) -> bool {
+    value == PLACEHOLDER || value == PLACEHOLDER.trim_end_matches(']')
+}
+
+/// Like `replace_all`, but goes on right behind the `val` of a match. What ends a value, such as a
+/// written `\n`, can also be the start of the next secret.
+fn replace_up_to_value<'a>(
+    pattern: &Regex,
+    text: &'a str,
+    mut replace: impl FnMut(&regex::Captures) -> String,
+) -> std::borrow::Cow<'a, str> {
+    let mut out = String::new();
+    let (mut copied, mut at) = (0, 0);
+    while let Some(caps) = pattern.captures_at(text, at) {
+        let whole = caps.get(0).expect("group 0 is the match");
+        let end = caps.name("val").map_or(whole.end(), |val| val.end());
+        let new = replace(&caps);
+        out.push_str(&text[copied..whole.start()]);
+        // Every replacement keeps what follows the value.
+        out.push_str(&new[..new.len() - (whole.end() - end)]);
+        copied = end;
+        at = end;
+        if whole.is_empty() {
+            break;
+        }
+    }
+    if copied == 0 {
+        return text.into();
+    }
+    out.push_str(&text[copied..]);
+    out.into()
+}
+
+/// Long English/CSS/URL identifiers containing `al-` without digits (e.g.
+/// `al-Mansur-biography-and-context-part-two`) are not Voyage Atlas keys.
+fn is_benign_al_slug(text: &str) -> bool {
+    let trimmed = text.trim_start_matches('\\');
+    trimmed.starts_with("al-")
+        && !trimmed.bytes().any(|b| b.is_ascii_digit())
+        && trimmed.split('-').count() >= 4
+}
+
+/// `{user}`, `${DB_PASS}`, `{$pass}`, `#{pw}`, `<password>`, `$DB_PASS` or `$db_pass` in a connection
+/// string. `$uperSecretPass` in mixed case can be a real password.
 fn is_placeholder(value: &str) -> bool {
-    let inner = value
+    if let Some(name) = value
         .trim_start_matches(['$', '#'])
         .strip_prefix('{')
         .and_then(|rest| rest.strip_suffix('}'))
@@ -478,13 +583,22 @@ fn is_placeholder(value: &str) -> bool {
                 .strip_prefix('<')
                 .and_then(|rest| rest.strip_suffix('>'))
         })
-        .or_else(|| value.strip_prefix('$'));
-    inner.is_some_and(|name| {
-        !name.is_empty()
+    {
+        let name = name.trim_start_matches('$');
+        return !name.is_empty()
             && name
                 .bytes()
-                .all(|b| is_name_byte(b) || matches!(b, b'.' | b'-'))
-    })
+                .all(|b| is_name_byte(b) || matches!(b, b'.' | b'-'));
+    }
+    if let Some(name) = value.strip_prefix('$') {
+        let in_case = |is_letter: fn(&u8) -> bool| {
+            name.bytes()
+                .all(|b| is_letter(&b) || b.is_ascii_digit() || b == b'_')
+        };
+        return !name.is_empty()
+            && (in_case(u8::is_ascii_uppercase) || in_case(u8::is_ascii_lowercase));
+    }
+    false
 }
 
 fn is_name_byte(byte: u8) -> bool {
@@ -676,6 +790,50 @@ mod tests {
         ] {
             assert_eq!(dlp.sanitize_text(text), (text.to_string(), 0));
         }
+    }
+
+    #[test]
+    fn more_forms_of_passwords_and_tokens_are_masked() {
+        let engine = DlpEngine::new();
+        for (text, expected) in [
+            (
+                "//npm.a.test/:_authToken=hunter22",
+                "//npm.a.test/:_authToken=[MCP-MOAT-REDACTED-SECRET]",
+            ),
+            (
+                "PGPASSWORD=hunter22 psql",
+                "PGPASSWORD=[MCP-MOAT-REDACTED-SECRET] psql",
+            ),
+            ("TOKEN='hunter22'", "TOKEN='[MCP-MOAT-REDACTED-SECRET]'"),
+            (
+                "ENV TOKEN=hunter22\\nUSER app",
+                "ENV TOKEN=[MCP-MOAT-REDACTED-SECRET]\\nUSER app",
+            ),
+        ] {
+            assert_eq!(
+                engine.sanitize_text(text),
+                (expected.to_string(), 1),
+                "{text}"
+            );
+        }
+        for text in [
+            "PAGE_TOKEN=hunter22",
+            "TOKEN=$(cat token.txt)",
+            "TOKEN=<your-token>",
+            "TOKEN=your_token_here",
+            "TOKEN=%GITHUB_TOKEN%",
+            "TOKEN=sys.argv[1]",
+            "SECRET=crypto.randomBytes(32)",
+            "//registry.npmjs.org/:_authToken=${{secrets.NPM_TOKEN}}",
+            "write(`//registry.npmjs.org/:_authToken=${NPM_TOKEN}`)",
+            "final FirebaseAuth _auth = FirebaseAuth.instance;",
+            "DB_PASSWORD=\"`cat /run/x`\"",
+            "\"changePassword\": \"/api/v1/users/password\"",
+        ] {
+            assert_eq!(engine.sanitize_text(text).1, 0, "{text}");
+        }
+        let (text, _) = engine.sanitize_text("TOKEN=abc123,password=\"hunter2hunter2\"");
+        assert!(!text.contains("hunter2"), "{text}");
     }
 
     #[test]

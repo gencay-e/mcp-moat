@@ -52,7 +52,9 @@ impl AuditDecision {
     }
 }
 
+// An unknown field is not covered by the hash, so it would be an unnoticed change.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AuditEvent {
     pub sequence: u64,
     pub timestamp: String,
@@ -386,18 +388,17 @@ fn verify_chain(
     wanted: &[(String, u64)],
 ) -> io::Result<ChainOutcome> {
     use AuditVerificationStatus::*;
-    // Half a record can end inside a character, so invalid UTF-8 is no read error.
-    let lines = reader
-        .split(b'\n')
-        .map(|line| line.map(|line| String::from_utf8_lossy(&line).into_owned()))
-        .collect::<io::Result<Vec<String>>>()?;
     let mut interrupted = Vec::new();
     let mut sessions: SessionState = HashMap::new();
     let mut seen: SeenPositions = HashMap::new();
     let mut count = 0;
     let done = |report, sessions, seen| Ok((report, sessions, seen));
 
-    for (line_index, line) in lines.iter().enumerate() {
+    // Stream line by line so multi-GB audit logs do not get buffered into RAM.
+    for (line_index, line_res) in reader.split(b'\n').enumerate() {
+        let line_bytes = line_res?;
+        // Half a record can end inside a character, so invalid UTF-8 is no read error.
+        let line = String::from_utf8_lossy(&line_bytes);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -586,6 +587,7 @@ pub struct CheckpointSession {
 /// the log against it detects a deleted log, a log cut back before the checkpoint and a log
 /// replaced by other sessions, which the hash chain alone cannot (see SECURITY.md).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditCheckpoint {
     pub format: String,
     pub version: u32,

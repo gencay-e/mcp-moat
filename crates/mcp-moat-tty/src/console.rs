@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
@@ -15,6 +16,7 @@ pub struct SessionApprovalCache {
     allowed_tools: HashSet<String>,
     allowed_actions: HashSet<String>,
     allowed_write_target_sets: HashSet<(String, Vec<PathBuf>)>,
+    clears: u64,
 }
 
 impl SessionApprovalCache {
@@ -53,6 +55,19 @@ impl SessionApprovalCache {
                 | "system_exec"
                 | "eval"
                 | "evaluate"
+                | "python"
+                | "python3"
+                | "node"
+                | "nodejs"
+                | "deno"
+                | "bun"
+                | "ruby"
+                | "perl"
+                | "docker"
+                | "kubectl"
+                | "ssh"
+                | "git_push"
+                | "git_reset"
         ) || lower.starts_with("run_")
             || lower.starts_with("exec_")
             || lower.starts_with("execute_")
@@ -165,6 +180,13 @@ impl SessionApprovalCache {
         self.allowed_tools.clear();
         self.allowed_actions.clear();
         self.allowed_write_target_sets.clear();
+        self.clears = self.clears.wrapping_add(1);
+    }
+
+    /// Changes with every [`clear`](Self::clear). An answer to a prompt that was shown before a
+    /// clear must not be stored after it.
+    pub fn clears(&self) -> u64 {
+        self.clears
     }
 }
 
@@ -246,17 +268,22 @@ impl DirectConsole {
                 return Err(io::Error::other("moat runs in the background"));
             }
             // SAFETY: the descriptor belongs to `terminal`, which is open.
-            unsafe { libc::tcflush(terminal.as_raw_fd(), libc::TCIFLUSH) };
+            if unsafe { libc::tcflush(terminal.as_raw_fd(), libc::TCIFLUSH) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             // SAFETY: the handle belongs to `terminal`, which is open.
-            unsafe {
+            if unsafe {
                 windows_sys::Win32::System::Console::FlushConsoleInputBuffer(
                     terminal.as_raw_handle(),
                 )
-            };
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
         }
         self.reader = Some(Box::new(BufReader::new(terminal.try_clone()?)));
         Ok(())
@@ -276,15 +303,129 @@ impl DirectConsole {
     }
 
     pub fn prompt_user(&mut self, prompt: &str) -> io::Result<String> {
+        let never = AtomicBool::new(false);
+        self.prompt_user_cancellable(prompt, &never)
+    }
+
+    /// Reads a line from the console key by key. A normal read waits for Enter once a key was
+    /// pressed, also Alt or Shift, and the prompt could not be cancelled any more.
+    #[cfg(windows)]
+    fn read_console_line(
+        &mut self,
+        terminal: &File,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> io::Result<String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Console::{ReadConsoleInputW, INPUT_RECORD, KEY_EVENT};
+        let mut line = String::new();
+        loop {
+            Self::wait_for_terminal_input(terminal, cancel)?;
+            let mut count = 0;
+            // SAFETY: the record is plain data; the call gets its address and a count of one, and
+            // the handle belongs to `terminal`. The union is read only for a key event.
+            let key = unsafe {
+                let mut record: INPUT_RECORD = std::mem::zeroed();
+                if ReadConsoleInputW(terminal.as_raw_handle(), &mut record, 1, &mut count) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if count == 0 || u32::from(record.EventType) != KEY_EVENT {
+                    continue;
+                }
+                let event = record.Event.KeyEvent;
+                if event.bKeyDown == 0 {
+                    continue;
+                }
+                event.uChar.UnicodeChar
+            };
+            match char::from_u32(u32::from(key)) {
+                Some('\r' | '\n') => {
+                    self.write_str("\r\n")?;
+                    return Ok(line);
+                }
+                Some('\u{8}') if line.pop().is_some() => self.write_str("\u{8} \u{8}")?,
+                Some(c) if !c.is_control() && line.len() < limit => {
+                    line.push(c);
+                    self.write_str(c.encode_utf8(&mut [0; 4]))?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn wait_for_terminal_input(terminal: &File, cancel: &AtomicBool) -> io::Result<()> {
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Approval cancelled",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let mut fds = libc::pollfd {
+                    fd: terminal.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `fds` references a live descriptor owned by `terminal`.
+                let rc = unsafe { libc::poll(&mut fds, 1, 100) };
+                if rc > 0 {
+                    return Ok(());
+                }
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+                use windows_sys::Win32::System::Threading::WaitForSingleObject;
+                // SAFETY: `terminal` owns a live console input handle.
+                let rc = unsafe { WaitForSingleObject(terminal.as_raw_handle(), 100) };
+                if rc == WAIT_OBJECT_0 {
+                    return Ok(());
+                }
+                if rc != WAIT_TIMEOUT {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+    }
+
+    fn prompt_user_cancellable(&mut self, prompt: &str, cancel: &AtomicBool) -> io::Result<String> {
+        const MAX_PROMPT_LINE: usize = 4096;
         self.write_str(prompt)?;
+        #[cfg(windows)]
+        if let Some(terminal) = self.terminal.as_ref().map(File::try_clone).transpose()? {
+            let line = self.read_console_line(&terminal, MAX_PROMPT_LINE, cancel)?;
+            return Ok(line.trim().to_lowercase());
+        }
         let mut line = Vec::new();
         if let Some(r) = &mut self.reader {
             // In a terminal without line mode (a full-screen client), Enter sends `\r`.
-            let ends_at_return = cfg!(unix) && self.terminal.is_some();
+            let ends_at_return = self.terminal.is_some();
+            if let Some(terminal) = &self.terminal {
+                Self::wait_for_terminal_input(terminal, cancel)?;
+            }
             for byte in io::Read::bytes(&mut *r) {
-                line.push(byte?);
-                let last = line.last();
-                if last == Some(&b'\n') || (ends_at_return && last == Some(&b'\r')) {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Approval cancelled",
+                    ));
+                }
+                let b = byte?;
+                if line.len() < MAX_PROMPT_LINE {
+                    line.push(b);
+                }
+                if b == b'\n' || (ends_at_return && b == b'\r') {
                     break;
                 }
             }
@@ -311,6 +452,18 @@ impl DirectConsole {
         &mut self,
         summary: &str,
         diff_preview: Option<&str>,
+    ) -> io::Result<ApprovalDecision> {
+        let never = AtomicBool::new(false);
+        self.ask_approval_detailed_cancellable(summary, diff_preview, "this session", &never)
+    }
+
+    /// Asks operator for approval with an explicit scope label and cancellation signal.
+    pub fn ask_approval_detailed_cancellable(
+        &mut self,
+        summary: &str,
+        diff_preview: Option<&str>,
+        scope_label: &str,
+        cancel: &AtomicBool,
     ) -> io::Result<ApprovalDecision> {
         let separator = "===============================================================\n";
         // Before the first output: the system can also stop a background process that writes.
@@ -341,10 +494,10 @@ impl DirectConsole {
         }
         self.discard_typed_ahead()?;
 
+        let prompt =
+            format!(" Allow this operation? [y]es / [n]o / [a]llow always ({scope_label}): ");
         loop {
-            let choice = self.prompt_user(
-                " Allow this operation? [y]es / [n]o / [a]llow always (this session): ",
-            )?;
+            let choice = self.prompt_user_cancellable(&prompt, cancel)?;
             match choice.as_str() {
                 "y" | "yes" => return Ok(ApprovalDecision::AllowOnce),
                 "n" | "no" | "q" | "quit" => return Ok(ApprovalDecision::Deny),
@@ -353,6 +506,8 @@ impl DirectConsole {
                     self.write_str(
                         " Please enter 'y' to approve, 'n' to reject, or 'a' to allow always.\n",
                     )?;
+                    // The rest of the wrong answer must not answer the next question.
+                    self.discard_typed_ahead()?;
                 }
             }
         }

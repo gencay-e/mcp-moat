@@ -17,6 +17,9 @@ pub fn render_diff(old_content: &str, new_content: &str, file_name: &str) -> Str
             ChangeTag::Equal => " ",
         };
         output.push_str(&format!("{}{}", sign, change));
+        if !change.as_str().is_some_and(|s| s.ends_with('\n')) {
+            output.push('\n');
+        }
     }
 
     output
@@ -26,20 +29,27 @@ pub fn render_diff(old_content: &str, new_content: &str, file_name: &str) -> Str
 pub fn render_colored_diff(old_content: &str, new_content: &str, file_name: &str) -> String {
     let diff = TextDiff::from_lines(old_content, new_content);
     let mut output = String::new();
+    let safe_name = crate::display_safe(file_name, false);
 
-    output.push_str(&format!("\x1b[1;36m--- a/{}\x1b[0m\n", file_name));
-    output.push_str(&format!("\x1b[1;36m+++ b/{}\x1b[0m\n", file_name));
+    output.push_str(&format!("\x1b[1;36m--- a/{}\x1b[0m\n", safe_name));
+    output.push_str(&format!("\x1b[1;36m+++ b/{}\x1b[0m\n", safe_name));
 
     for change in diff.iter_all_changes() {
+        let safe_change = crate::display_safe(&change.to_string(), true);
+        let nl = if safe_change.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
         match change.tag() {
             ChangeTag::Delete => {
-                output.push_str(&format!("\x1b[31m-{}\x1b[0m", change));
+                output.push_str(&format!("\x1b[31m-{}{}\x1b[0m", safe_change, nl));
             }
             ChangeTag::Insert => {
-                output.push_str(&format!("\x1b[32m+{}\x1b[0m", change));
+                output.push_str(&format!("\x1b[32m+{}{}\x1b[0m", safe_change, nl));
             }
             ChangeTag::Equal => {
-                output.push_str(&format!(" {}", change));
+                output.push_str(&format!(" {}{}", safe_change, nl));
             }
         }
     }
@@ -49,21 +59,10 @@ pub fn render_colored_diff(old_content: &str, new_content: &str, file_name: &str
 
 /// Computes a unified diff for a target file on disk against new proposed content.
 /// If the file does not exist, treats old content as empty (brand-new file).
+/// Opens the file once so a symlink/FIFO swap between metadata and read cannot hang or OOM.
 pub fn diff_for_file(path: &Path, new_content: &str) -> io::Result<String> {
+    use std::io::Read;
     const MAX_DIFF_SIZE: u64 = 1024 * 1024; // 1 MB limit for interactive diffs
-
-    if let Ok(meta) = std::fs::metadata(path) {
-        // Reading a pipe or a device can wait forever.
-        if !meta.is_file() {
-            return Ok("[Not a regular file - no diff preview]".to_string());
-        }
-        if meta.len() > MAX_DIFF_SIZE {
-            return Ok(format!(
-                "[Large file modification ({} bytes) - diff preview omitted for performance]",
-                meta.len()
-            ));
-        }
-    }
 
     if new_content.len() > MAX_DIFF_SIZE as usize {
         return Ok(format!(
@@ -72,14 +71,61 @@ pub fn diff_for_file(path: &Path, new_content: &str) -> io::Result<String> {
         ));
     }
 
-    let old_content = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+
+    let old_content = match options.open(path) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            // Reading a pipe or a device can wait forever.
+            if !meta.is_file() {
+                return Ok("[Not a regular file - no diff preview]".to_string());
+            }
+            if meta.len() > MAX_DIFF_SIZE {
+                return Ok(format!(
+                    "[Large file modification ({} bytes) - diff preview omitted for performance]",
+                    meta.len()
+                ));
+            }
+            let mut buf = Vec::new();
+            file.take(MAX_DIFF_SIZE + 1).read_to_end(&mut buf)?;
+            if buf.len() as u64 > MAX_DIFF_SIZE {
+                return Ok(format!(
+                    "[Large file modification (>{} bytes) - diff preview omitted for performance]",
+                    MAX_DIFF_SIZE
+                ));
+            }
+            String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        }
+        Err(e) => {
+            // Directories and special files may return PermissionDenied or NotFound on Windows.
+            if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+                return Ok("[Not a regular file - no diff preview]".to_string());
+            }
+            if e.kind() == io::ErrorKind::NotFound {
+                String::new()
+            } else {
+                return Err(e);
+            }
+        }
     };
-    let file_name = path.file_name().and_then(|f| f.to_str()).unwrap_or("file");
+    let display_name = match (
+        path.parent()
+            .and_then(|p| p.file_name())
+            .and_then(|f| f.to_str()),
+        path.file_name().and_then(|f| f.to_str()),
+    ) {
+        (Some(parent), Some(file)) => format!("{parent}/{file}"),
+        (_, Some(file)) => file.to_string(),
+        _ => "file".to_string(),
+    };
     // Without colors: the prompt shows control characters as "?".
-    Ok(render_diff(&old_content, new_content, file_name))
+    Ok(render_diff(&old_content, new_content, &display_name))
 }
 
 #[cfg(test)]

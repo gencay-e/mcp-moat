@@ -98,7 +98,7 @@ Other commands: `moat audit query <file> --violations-only`, `moat audit query <
 
 ### Schema and output reduction (`--compact-schemas`, `--max-output-bytes`, `--hide-tool`)
 
-* `--compact-schemas` removes metadata such as `$schema`, `title`, `examples` and long descriptions from `tools/list` responses. With `--read-only`, tools that modify files are removed from the list.
+* `--compact-schemas` removes metadata such as `$schema`, `title`, `examples`, `default` and long descriptions from `tools/list` responses while preserving `tool.annotations`. With `--read-only`, tools that modify files are removed from the list.
 * `--max-output-bytes <N>` cuts text output of a tool or resource to N bytes and adds a marker.
 * `--hide-tool <name>` removes a tool from `tools/list` and blocks calls to it.
 
@@ -181,7 +181,7 @@ Presets: `filesystem`, `git`, `fetch`, `sqlite`, `memory`, `postgres`, `playwrig
 
 ### Configuration (`moat.toml`)
 
-Give the file with `--config`. `moat wrap` and `moat codegen` do not start if there is a `moat.toml` in the current directory and neither `--config` nor `--no-config` is given: the file could have come with a cloned project and turn the protection off. `check` and `explain` read `./moat.toml` by default. Keep the file outside projects that you did not write yourself.
+`wrap`, `explain` and `codegen` accept repeatable `--preset` flags. `wrap` and `codegen` do not start if there is a `moat.toml` in the current directory and neither `--config` nor `--no-config` is given: the file could have come with a cloned project and turn the protection off. `check` and `explain` read `./moat.toml` by default and also accept `--no-config` (and `--hide-tool` on `explain`). Keep the file outside projects that you did not write yourself.
 
 Relative paths written in the file (`allowed_paths`, `audit_log`, `protected_files` and `allowed_paths` of presets under `[presets.<name>]`) are resolved against the folder that contains the file, so a config works the same from any working directory. Paths from command-line flags such as `--allow`, and the built-in default (`allowed_paths = ["."]` when the key is missing), stay relative to the current working directory. Built-in presets do not change `allowed_paths` and never turn off `read_only` or `require_approval_on_write` from the file.
 

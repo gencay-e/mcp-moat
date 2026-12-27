@@ -66,9 +66,9 @@ pub enum Commands {
         #[arg(long = "audit-level", value_parser = ["full", "decisions_only", "violations_only"])]
         audit_level: Option<String>,
 
-        /// Preconfigured security preset (filesystem, git, fetch, sqlite, memory, postgres, playwright)
+        /// Preconfigured security preset (filesystem, git, fetch, sqlite, memory, postgres, playwright); repeatable
         #[arg(long = "preset", short = 'p')]
-        preset: Option<String>,
+        preset: Vec<String>,
 
         /// Compact outbound tool schemas and strip verbose metadata to save prompt tokens
         #[arg(long = "compact-schemas")]
@@ -101,9 +101,12 @@ pub enum Commands {
         /// Path to custom moat.toml configuration file (defaults to ./moat.toml)
         #[arg(long = "config", short = 'c')]
         config: Option<PathBuf>,
-        /// Preconfigured security preset (filesystem, git, fetch, sqlite, memory, postgres, playwright)
+        /// Ignore a moat.toml in the current directory and use the built-in defaults
+        #[arg(long = "no-config", conflicts_with = "config")]
+        no_config: bool,
+        /// Preconfigured security preset (filesystem, git, fetch, sqlite, memory, postgres, playwright); repeatable
         #[arg(long = "preset", short = 'p')]
-        preset: Option<String>,
+        preset: Vec<String>,
         /// Allowed root directory, as for `wrap` (can specify multiple)
         #[arg(long = "allow", short = 'a')]
         allow: Vec<PathBuf>,
@@ -116,6 +119,12 @@ pub enum Commands {
         /// Explain as `wrap --monitor` would see it (decisions are logged, not enforced)
         #[arg(long = "monitor")]
         monitor: bool,
+        /// Hide and block specific tools from the LLM agent (can specify multiple)
+        #[arg(long = "hide-tool")]
+        hide_tool: Vec<String>,
+        /// Decide as `wrap --audit-log` does: the log is a protected file
+        #[arg(long = "audit-log")]
+        audit_log: Option<PathBuf>,
         /// Print the explanation as JSON
         #[arg(long = "json")]
         json: bool,
@@ -146,6 +155,9 @@ pub enum Commands {
         /// Path to custom moat.toml configuration file (defaults to ./moat.toml)
         #[arg(long = "config", short = 'c')]
         config: Option<PathBuf>,
+        /// Ignore a moat.toml in the current directory and validate the built-in defaults
+        #[arg(long = "no-config", conflicts_with = "config")]
+        no_config: bool,
     },
 
     /// Generate shell completion scripts for moat
@@ -177,9 +189,9 @@ pub enum Commands {
         #[arg(long = "hide-tool")]
         hide_tool: Vec<String>,
 
-        /// Preconfigured security preset (filesystem, git, fetch, sqlite, memory, postgres, playwright)
+        /// Preconfigured security preset (filesystem, git, fetch, sqlite, memory, postgres, playwright); repeatable
         #[arg(long = "preset", short = 'p')]
-        preset: Option<String>,
+        preset: Vec<String>,
 
         /// Path to custom moat.toml configuration file
         #[arg(long = "config", short = 'c')]
@@ -292,9 +304,7 @@ fn format_audit_event(event: &AuditEvent) -> String {
         decision_str,
         dlp_str
     );
-    line.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+    mcp_moat_tty::display_safe(&line, false)
 }
 
 fn seek_to_audit_follow_start(
@@ -320,23 +330,50 @@ fn seek_to_audit_follow_start(
     Ok(())
 }
 
+/// The default settings with commented examples. The examples stand before the first table: below
+/// `[presets]` they would belong to it. A key that is already there gets none, two are an error.
+fn init_template(header: &str, settings: &str) -> String {
+    let mut examples = String::from("# Optional settings (uncomment to customize):\n");
+    for (key, value) in [
+        ("scrub_env", "true"),
+        ("pass_env", "[]"),
+        ("clear_env", "false"),
+        ("custom_path_keys", "[]"),
+        ("custom_command_keys", "[]"),
+        ("dlp_base64_heuristic", "false"),
+    ] {
+        if !settings
+            .lines()
+            .any(|line| line.starts_with(&format!("{key} = ")))
+        {
+            examples.push_str(&format!("# {key} = {value}\n"));
+        }
+    }
+    examples.push_str(
+        "# blocked_files = [\".env\", \".env.*\", \"*.pem\", \"*.key\", \"id_rsa*\", \"id_ed25519*\"]\n",
+    );
+    let split = settings.find("\n[").map_or(settings.len(), |at| at + 1);
+    let (top, tables) = settings.split_at(split);
+    format!("{header}{top}\n{examples}\n{tables}")
+}
+
 struct LoadedConfig {
     config: PolicyConfig,
     source: Option<PathBuf>,
 }
 
-/// Config file, then preset, then CLI flags: the order `wrap` and `explain` share.
+/// Config file, then presets, then CLI flags: the order `wrap` and `explain` share.
 fn policy_from_cli(
     config: Option<&Path>,
     no_config: bool,
-    preset: Option<&str>,
+    presets: &[String],
     allow: Vec<PathBuf>,
     read_only: bool,
     require_approval: bool,
     monitor: bool,
 ) -> Result<LoadedConfig> {
     let mut loaded = load_policy_config(config, no_config)?;
-    if let Some(p_name) = preset {
+    for p_name in presets {
         loaded
             .config
             .apply_preset(p_name)
@@ -592,7 +629,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Init { path, force } => {
-            if path.exists() && !force {
+            if path.symlink_metadata().is_ok() && !force {
                 eprintln!(
                     "[moat] Error: File '{}' already exists. Use --force to overwrite.",
                     path.display()
@@ -601,16 +638,18 @@ async fn main() -> Result<()> {
             }
             let default_config = PolicyConfig::default();
             let header = "# Default mcp-moat configuration (generated by `moat init`).\n# Edit allowed_paths, presets, and audit settings as needed; validate with `moat check`.\n\n";
-            let toml_str = format!("{}{}", header, toml::to_string_pretty(&default_config)?);
-            std::fs::write(&path, toml_str)?;
+            std::fs::write(
+                &path,
+                init_template(header, &toml::to_string_pretty(&default_config)?),
+            )?;
             eprintln!(
                 "[moat] Initialized default configuration at: {}",
                 path.display()
             );
             Ok(())
         }
-        Commands::Check { config } => {
-            let loaded = load_policy_config(config.as_deref(), false)?;
+        Commands::Check { config, no_config } => {
+            let loaded = load_policy_config(config.as_deref(), no_config)?;
             let source = loaded
                 .source
                 .as_deref()
@@ -661,25 +700,36 @@ async fn main() -> Result<()> {
         }
         Commands::Explain {
             config,
+            no_config,
             preset,
             allow,
             read_only,
             require_approval,
             monitor,
+            hide_tool,
+            audit_log,
             json,
             tool,
             args,
             resource,
         } => {
-            let loaded = policy_from_cli(
+            let mut loaded = policy_from_cli(
                 config.as_deref(),
-                false,
-                preset.as_deref(),
+                no_config,
+                &preset,
                 allow,
                 read_only,
                 require_approval,
                 monitor,
             )?;
+            for ht in hide_tool {
+                if !loaded.config.hidden_tools.contains(&ht) {
+                    loaded.config.hidden_tools.push(ht);
+                }
+            }
+            if audit_log.is_some() {
+                loaded.config.audit_log = audit_log;
+            }
             let source = loaded.source.clone();
             let monitor = loaded.config.monitor_mode;
             let policy = PolicyEngine::new(loaded.config)?;
@@ -739,7 +789,7 @@ async fn main() -> Result<()> {
             let loaded = policy_from_cli(
                 config.as_deref(),
                 no_config,
-                preset.as_deref(),
+                &preset,
                 allow,
                 read_only,
                 require_approval,
@@ -764,6 +814,9 @@ async fn main() -> Result<()> {
                 policy_config.compact_schemas = true;
             }
             if let Some(m) = max_output_bytes {
+                if m == 0 {
+                    eprintln!("[moat] Warning: --max-output-bytes 0 disables output truncation.");
+                }
                 policy_config.max_output_bytes = Some(m);
             }
             for ht in hide_tool {
@@ -813,7 +866,7 @@ async fn main() -> Result<()> {
 
             let mut policy_config = load_policy_config(config.as_deref(), no_config)?.config;
 
-            if let Some(ref p_name) = preset {
+            for p_name in &preset {
                 policy_config
                     .apply_preset(p_name)
                     .with_context(|| format!("Failed to apply preset '{}'", p_name))?;
@@ -852,7 +905,6 @@ async fn main() -> Result<()> {
                 parsed
             } else if !server_command.is_empty() {
                 use std::process::Stdio;
-                use tokio::io::AsyncBufReadExt;
                 use tokio::process::Command as TokioCommand;
 
                 let cmd = &server_command[0];
@@ -865,7 +917,7 @@ async fn main() -> Result<()> {
                     child_command.as_std_mut(),
                     policy.config(),
                 );
-                #[cfg(windows)]
+                #[cfg(any(unix, windows))]
                 mcp_moat_proxy::process::prepare(&mut child_command);
                 let mut child = child_command
                     .args(args)
@@ -874,8 +926,8 @@ async fn main() -> Result<()> {
                     .stderr(Stdio::null())
                     .spawn()
                     .with_context(|| format!("Failed to spawn MCP server '{}'", cmd))?;
-                #[cfg(windows)]
-                let _child_job = match mcp_moat_proxy::process::attach_and_resume(&mut child) {
+                #[cfg(any(unix, windows))]
+                let child_job = match mcp_moat_proxy::process::attach_and_resume(&mut child) {
                     Ok(job) => job,
                     Err(error) => {
                         let _ = child.wait().await;
@@ -883,10 +935,12 @@ async fn main() -> Result<()> {
                     }
                 };
 
-                let found_tools = async {
+                let found_tools = tokio::select! {
+                    code = mcp_moat_proxy::stop_signal() => Err(code),
+                    found = async {
                     let mut stdin = child.stdin.take().context("Failed to open child stdin")?;
                     let stdout = child.stdout.take().context("Failed to open child stdout")?;
-                    let mut reader = tokio::io::BufReader::new(stdout).lines();
+                    let mut reader = tokio::io::BufReader::new(stdout);
                     tokio::time::timeout(
                         std::time::Duration::from_secs(10),
                         live::fetch_tools(&mut stdin, &mut reader, cmd),
@@ -895,12 +949,16 @@ async fn main() -> Result<()> {
                     .map_err(|_| {
                         anyhow::anyhow!("Timed out waiting for codegen responses from '{}'", cmd)
                     })?
-                }
-                .await;
+                    } => Ok(found),
+                };
                 let _ = child.kill().await;
-                let _ = child.wait().await;
+                #[cfg(any(unix, windows))]
+                drop(child_job);
 
-                found_tools?
+                match found_tools {
+                    Ok(found) => found?,
+                    Err(code) => std::process::exit(code),
+                }
             } else {
                 eprintln!("[moat] Error: Either --from-json <path> or a server command (-- <cmd>) is required for codegen.");
                 std::process::exit(1);
@@ -1013,9 +1071,39 @@ async fn main() -> Result<()> {
                         let json = serde_json::to_string_pretty(&checkpoint)?;
                         match output {
                             Some(out) => {
-                                std::fs::write(&out, format!("{json}\n")).with_context(|| {
+                                if std::fs::symlink_metadata(&out)
+                                    .is_ok_and(|m| m.file_type().is_symlink())
+                                {
+                                    anyhow::bail!(
+                                        "Refusing to follow symlink at checkpoint path '{}'",
+                                        out.display()
+                                    );
+                                }
+                                // A checkpoint is never written over anything else, above all not
+                                // over the log, also not through a hard link.
+                                if std::fs::read(&out).is_ok_and(|old| {
+                                    !old.is_empty()
+                                        && serde_json::from_slice::<AuditCheckpoint>(&old).is_err()
+                                }) {
+                                    anyhow::bail!(
+                                        "'{}' exists and is no checkpoint; it is not overwritten",
+                                        out.display()
+                                    );
+                                }
+                                let mut options = std::fs::OpenOptions::new();
+                                options.write(true).create(true).truncate(true);
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::OpenOptionsExt;
+                                    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+                                }
+                                let mut file = options.open(&out).with_context(|| {
                                     format!("Failed to write checkpoint '{}'", out.display())
                                 })?;
+                                file.write_all(format!("{json}\n").as_bytes())
+                                    .with_context(|| {
+                                        format!("Failed to write checkpoint '{}'", out.display())
+                                    })?;
                                 eprintln!(
                                     "[moat] Checkpoint of {} records in {} sessions written to {}",
                                     checkpoint.total_records,
@@ -1052,6 +1140,7 @@ async fn main() -> Result<()> {
 
                 let mut matched_count = 0;
                 let mut violation_count = 0;
+                let mut malformed_count = 0;
                 // Half a record can end inside a character, so invalid UTF-8 is no read error.
                 for line_res in reader.split(b'\n') {
                     let line = line_res?;
@@ -1068,8 +1157,10 @@ async fn main() -> Result<()> {
                                 .as_ref()
                                 .map(|d| d.is_violation())
                                 .unwrap_or(false)
-                                || event.operator_decision.as_deref() == Some("Deny")
-                                || event.operator_decision.as_deref() == Some("MonitorForwarded")
+                                || matches!(
+                                    event.operator_decision.as_deref(),
+                                    Some("Deny" | "MonitorForwarded" | "MonitorBypass")
+                                )
                                 || event.dlp_redactions.unwrap_or(0) > 0;
 
                             if violations_only && !is_violation {
@@ -1090,6 +1181,7 @@ async fn main() -> Result<()> {
                             matched_count += 1;
                         }
                         Err(e) => {
+                            malformed_count += 1;
                             eprintln!("[moat] Warning: Malformed audit record encountered: {}", e);
                         }
                     }
@@ -1099,7 +1191,7 @@ async fn main() -> Result<()> {
                     eprintln!("[moat] No audit events matched the filter.");
                 }
 
-                if strict && violation_count > 0 {
+                if strict && (violation_count > 0 || malformed_count > 0) {
                     std::process::exit(1);
                 }
 
@@ -1157,14 +1249,27 @@ async fn main() -> Result<()> {
                     }
                     let mut reader = tokio::io::BufReader::new(tokio::fs::File::from_std(file));
 
+                    const MAX_TAIL_LINE_BYTES: usize = 16 * 1024 * 1024;
                     loop {
                         match reader.read_until(b'\n', &mut line_buf).await {
                             Ok(0) => {
                                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                             }
+                            Ok(_) if line_buf.len() > MAX_TAIL_LINE_BYTES => {
+                                eprintln!(
+                                    "[moat] Warning: Dropping oversized audit tail line (>16 MB)."
+                                );
+                                line_buf.clear();
+                            }
                             Ok(_) if line_buf.ends_with(b"\n") => {
-                                if let Ok(event) = serde_json::from_slice::<AuditEvent>(&line_buf) {
-                                    println!("{}", format_audit_event(&event));
+                                if !line_buf.trim_ascii().is_empty() {
+                                    match serde_json::from_slice::<AuditEvent>(&line_buf) {
+                                        Ok(event) => println!("{}", format_audit_event(&event)),
+                                        Err(e) => eprintln!(
+                                            "[moat] Warning: Malformed audit record: {}",
+                                            e
+                                        ),
+                                    }
                                 }
                                 line_buf.clear();
                             }

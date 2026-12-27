@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.8.0 (2026-12-26)
+
+Security release. Everyone should update, above all if you use moat with a git server. 0.7.1 was never released; its fixes are included here.
+
+### Breaking
+
+* A git tool without a repository path is blocked if moat was started outside `allowed_paths`.
+* If only a folder inside a repository is allowed (`--allow repo/pkg`), git tools are blocked there. The same holds for a worktree or submodule without its main repository. git reads the settings and the history of the whole repository, so allow its folder.
+* `git_branch` and `git_remote` run without approval only in a mode that reads (`list`, `show`, `get-url`, `status` and similar). With the git preset, `create` for a branch runs without approval like `git_create_branch`. Any other mode asks, and `--read-only` blocks all of them.
+* `scrub_env = true` removes more variables: `GIT_*` variables that redirect git or run programs, variables that load code (`LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`, `BASH_ENV` and similar), and more credentials (`AWS_ACCESS_KEY_ID`, `KUBECONFIG`, `*_PASS`, `*_CREDENTIALS` and others, see `SECURITY.md`). If a server needs one of them, list it in `pass_env`.
+* On Linux and macOS the server has no terminal any more. A program that asks for a password at the terminal (`ssh`, `git`) fails instead. Use an agent or a credential helper.
+* A message with the same JSON key twice in one object is rejected with `-32600`, and an incomplete `completion/complete` request with `-32602`.
+* `max_output_bytes` counts for the whole result, no longer for each text block.
+* `moat audit query --strict` also fails on damaged lines and on calls that monitor mode let through.
+
+### Added
+
+* `--no-config` for `check` and `explain`, `--hide-tool` and `--audit-log` for `explain`, and more than one `--preset` for `wrap`, `explain` and `codegen`.
+* `moat init` writes all settings, among them `scrub_env`, `pass_env`, and `custom_path_keys`, and a commented example for `blocked_files`.
+
+### Security
+
+* **git:** An agent could read and commit files outside the allowed folder when git used a repository above it, when moat was started elsewhere, or when `.git` was a link or a file that points outside. `git_diff` compared any two files in a folder without a repository. Paths in `target`, `base_branch`, `ref1`, `repository` and nested arguments were not checked. `HEAD:.env` got around `blocked_files`. An option in any argument, such as `--output=<file>` for `git_diff`, could write a file; options that do not only read now ask first.
+* **Prompts and completions:** `prompts/get` did not check `target` of git prompts, and `completion/complete` forwarded several forms without a check.
+* **Folders:** Moving, copying or deleting a folder now asks if it holds `.git`, `.env` or agent settings, and is blocked if it holds an entry of `blocked_files`.
+* **Protected files:** Writes to shell startup files, `.cargo`, `.kube`, `.docker`, `.gnupg`, `.netrc`, `.pypirc`, `.gitlab-ci.yml`, `.pre-commit-config.yaml` and similar files ask first.
+* **Paths:** More argument names for a base folder are known (`root`, `dir`, `base_path`, `repo` and others). Paths in nested JSON text, in `sqlite:///` addresses and `file:` addresses in arguments such as `source_url` are checked. An empty path is blocked.
+* **Commands:** `git clean -df`, `sh -c"..."`, `powershell/e`, `rm -rf /./`, joined lines and commands hidden with `^`, backticks, backslashes or lists got around `blocked_commands`.
+* **Duplicate keys:** With the same key twice, moat checked the last value while a server could use the first.
+* **Unreadable messages:** A message of the server that is no valid JSON (`1e400`, too many levels) or a batch passed without a check. It is withheld now, and the client gets an error if the message has a readable id (not for a batch). `NaN` and `Infinity`, which Python writes, become `null`.
+* **Masking:** New are `Authorization: Basic`, Azure `AccountKey=`, Stripe `whsec_`, Google `ya29.`, Slack `xapp-` and webhook addresses, more GitLab tokens, TestPyPI tokens, Voyage AI keys that begin with `al-`, `_authToken=` in `.npmrc`, `privateKey`, and `PGPASSWORD=`, `TOKEN=` and `SECRET=` in upper case.
+* **Output limits:** `max_output_bytes` and `hidden_tools` also work for `structuredContent` and for names written with `\u` escapes.
+* **Approval:** "Allow always" for one `git_branch` or `git_remote` change no longer covers other changes. When the server reports a new tool list, earlier approvals are forgotten, and an answer to a prompt that was already open counts for that call only. An approval for `move_file` or `copy_file` no longer covers the opposite direction. A call that the client cancels is no longer run after a late "yes".
+* **Audit log:** moat does not follow a symbolic link at the path of the log, and on Linux and macOS only the owner can read a new log. Requests of the server and new tool lists are recorded.
+
+### Fixed
+
+* `git_diff` with `HEAD~1` in `source`, `from` or `to` was blocked as a short file name.
+* On Linux and macOS, processes that a launcher such as `npx` had started could keep running after moat. moat now ends them, also after Ctrl+C in `codegen` and when the terminal is closed.
+* On Windows, a prompt could not be cancelled after a key had been pressed. The server no longer shares the console of moat, and relative folders in `PATH` are ignored.
+* `moat audit checkpoint` does not write over a file that is no checkpoint, and `audit verify` reports fields that were added to a record.
+* A call that repeats a program name thousands of times, or a result with thousands of masked keys, could keep moat busy for minutes.
+* Large calls that wait for approval no longer use memory without limit.
+* `--compact-schemas` keeps the hints in `annotations`, for example that a tool deletes something.
+* `codegen` escapes backslashes and HTML in descriptions and removes control characters.
+
 ## 0.7.0 (2026-12-26)
 
 Security release. Everyone should update, above all if you work with cloned projects or approve calls at the prompt.

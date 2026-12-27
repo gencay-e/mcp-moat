@@ -1,7 +1,7 @@
 //! Command arguments: extraction, shell tokenizing and blocked-command matching.
 use super::*;
 
-pub(super) const BUILTIN_PWSH_PATTERN: &str = r"(?i)\b(?:powershell|pwsh)(?:\.exe)?\b.*?(?:^|\s)[-/](?:e|ec|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\b";
+pub(super) const BUILTIN_PWSH_PATTERN: &str = r"(?i)\b(?:powershell|pwsh)(?:\.exe)?\b(?:.*?[\s]|)[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:[^\w/\\.-]|$)";
 
 /// Compiles the built-in PowerShell encoded-command pattern.
 /// A compile failure is returned as an error so the policy engine refuses to start (fail-closed).
@@ -46,14 +46,23 @@ fn collect_commands(
     let is_container = |v: &serde_json::Value| v.is_object() || v.is_array();
     match val {
         serde_json::Value::Object(map) => {
-            let is_arg_key =
-                |key: &str| ["args", "arguments", "parameters", "params"].contains(&key);
             let is_script_key =
                 |key: &str| ["script", "code", "input", "expression"].contains(&key);
             let is_cmd_key = |key: &str| {
                 is_command_key(key)
                     || ["executable", "program", "line"].contains(&key)
                     || custom_keys.iter().any(|custom| norm_key(custom) == key)
+            };
+
+            // `flags` and `options` belong to a command only next to one. Alone they are ordinary
+            // arguments: `{"pattern": "a", "flags": "i"}`.
+            let has_command = map.keys().any(|k| {
+                let key = norm_key(k);
+                is_cmd_key(&key) || is_script_key(&key) || key == "shell"
+            });
+            let is_arg_key = |key: &str| {
+                ["args", "arguments", "parameters", "params"].contains(&key)
+                    || (has_command && ["flags", "options"].contains(&key))
             };
 
             let mut cmd_parts = Vec::new();
@@ -85,19 +94,22 @@ fn collect_commands(
             }
 
             if arg_parts.is_empty() && !(cmd_parts.is_empty() && script_parts.is_empty()) {
-                arg_parts.extend(others.iter().find_map(|v| find_args_in_value(v)));
+                for other in &others {
+                    if let Some(found) = find_args_in_value(other) {
+                        arg_parts.push(found);
+                    }
+                }
             }
-            let cmd_parts_are_empty = cmd_parts.is_empty();
             // `script` can be the program itself, or what the program reads.
             let parts = if cmd_parts.is_empty() {
                 [script_parts, arg_parts].concat()
             } else {
                 [cmd_parts, arg_parts, script_parts].concat()
             };
-            if is_empty_command || !cmd_parts_are_empty {
-                // `{"command": "ls", "shell": "/bin/bash"}`
-                let shell = map.iter().find(|(k, _)| norm_key(k) == "shell");
-                commands.extend(shell.and_then(|(_, v)| command_text(v, custom_keys)));
+            // Always capture `shell` even when `command` is omitted.
+            let shell = map.iter().find(|(k, _)| norm_key(k) == "shell");
+            if let Some((_, v)) = shell {
+                commands.extend(command_text(v, custom_keys));
             }
             if !parts.is_empty() || is_empty_command {
                 commands.push(parts.join(" "));
@@ -134,6 +146,23 @@ pub(super) fn all_commands(call: &ToolCallParams, custom_keys: &[String]) -> Vec
     commands
 }
 
+/// True if a prompt argument, at any depth, is a command by its name. Other text such as `script`,
+/// `code` or `options` is ordinary content of a prompt.
+pub(super) fn has_command_key(val: &serde_json::Value, custom_keys: &[String]) -> bool {
+    match val {
+        serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
+            let key = norm_key(k);
+            ((is_command_key(&key) || custom_keys.iter().any(|custom| norm_key(custom) == key))
+                && command_text(v, custom_keys).is_some_and(|text| !text.trim().is_empty()))
+                || has_command_key(v, custom_keys)
+        }),
+        serde_json::Value::Array(items) => {
+            items.iter().any(|item| has_command_key(item, custom_keys))
+        }
+        _ => false,
+    }
+}
+
 pub fn extract_command_argument(call: &ToolCallParams, custom_keys: &[String]) -> Option<String> {
     let commands = all_commands(call, custom_keys);
     (!commands.is_empty()).then(|| commands.join("\n"))
@@ -152,9 +181,9 @@ pub(super) const SHELL_SEPARATORS: &[char] = &[
 /// `-rf` are expanded for these programs only, because other programs (for
 /// example PowerShell) use single-dash long options such as `-NoProfile`.
 pub(super) const POSIX_SHORT_FLAG_TOOLS: &[&str] = &[
-    "awk", "cat", "chgrp", "chmod", "chown", "chroot", "cp", "cut", "df", "du", "find", "grep",
-    "head", "kill", "ln", "ls", "mkdir", "mount", "mv", "ps", "rm", "rmdir", "sed", "sort", "tail",
-    "tar", "touch", "tr", "umount", "uniq", "wc", "xargs",
+    "awk", "cat", "chgrp", "chmod", "chown", "chroot", "cp", "cut", "df", "du", "find", "git",
+    "grep", "head", "kill", "ln", "ls", "mkdir", "mount", "mv", "ps", "rm", "rmdir", "sed", "sort",
+    "tail", "tar", "touch", "tr", "umount", "uniq", "wc", "xargs",
 ];
 
 /// Splits a shell command into segments and words, honoring single/double quotes.
@@ -182,7 +211,17 @@ pub(super) fn tokenize_command_segments(input: &str) -> Vec<Vec<String>> {
         match quote {
             Some(q) if ch == q => quote = None,
             Some(_) => word.push(ch),
-            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == '\'' || ch == '"' => {
+                // Split flag-attached quotes such as `sh -c"rm -rf /"` or `cmd /c"..."`.
+                if (word.starts_with('-') || word.starts_with('/'))
+                    && word.len() >= 2
+                    && word.len() <= 3
+                    && word[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                {
+                    words.push(std::mem::take(&mut word));
+                }
+                quote = Some(ch);
+            }
             None if SHELL_SEPARATORS.contains(&ch) => {
                 if !word.is_empty() {
                     words.push(std::mem::take(&mut word));
@@ -229,14 +268,24 @@ pub(super) fn normalize_program_token(token: &str) -> String {
 }
 
 /// Normalizes a non-program token for comparison. Root-like tokens (`/`, `//`,
-/// `/*`) all refer to the filesystem root and are treated as equivalent.
+/// `/*`, `/./`, `/.`, `/..`, `/*/`) all refer to the filesystem root and are treated as equivalent.
 pub(super) fn normalize_arg_token(token: &str) -> String {
     let lower = token.to_ascii_lowercase();
     if !lower.is_empty() && lower.chars().all(|c| c == '/' || c == '\\') {
         return "/".to_string();
     }
-    if lower == "/*" || lower == "\\*" {
+    let slash_norm = lower.replace('\\', "/");
+    if matches!(
+        slash_norm.as_str(),
+        "/*" | "/." | "/./" | "/.." | "/../" | "/*/"
+    ) {
         return "/".to_string();
+    }
+    if slash_norm.len() == 3
+        && slash_norm.as_bytes()[0].is_ascii_alphabetic()
+        && slash_norm.ends_with(":/")
+    {
+        return slash_norm[..2].to_string();
     }
     lower
 }
@@ -336,6 +385,55 @@ pub(super) fn is_nested_command_candidate(word: &str, command: &str) -> bool {
             .any(|ch| ch.is_whitespace() || SHELL_SEPARATORS.contains(&ch))
 }
 
+fn skip_line_break(chars: &mut std::iter::Peekable<std::str::Chars>) -> bool {
+    let is_crlf = chars.peek() == Some(&'\r') && chars.clone().nth(1) == Some('\n');
+    if is_crlf {
+        chars.next();
+    }
+    chars.next_if_eq(&'\n').is_some()
+}
+
+/// Secondary normalized view for obfuscated commands (cmd `^`, PowerShell backtick, Unicode
+/// dashes, and Unix backslash escapes outside Windows drive paths).
+fn deobfuscate_command(cmd: &str, join_lines: bool) -> Option<String> {
+    let bytes = cmd.as_bytes();
+    let looks_windows_path =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    let mut out = String::with_capacity(cmd.len());
+    let mut changed = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            // At the end of a line they can join it with the next one.
+            '^' | '`' => {
+                changed = true;
+                if join_lines {
+                    skip_line_break(&mut chars);
+                }
+            }
+            '\u{2013}' | '\u{2014}' | '\u{2015}' => {
+                out.push('-');
+                changed = true;
+            }
+            '\\' if !looks_windows_path => {
+                if join_lines && skip_line_break(&mut chars) {
+                    changed = true;
+                    continue;
+                }
+                if let Some(&next) = chars.peek() {
+                    if next.is_ascii_alphanumeric() || matches!(next, '/' | '*' | '-' | '.' | ' ') {
+                        changed = true;
+                        continue;
+                    }
+                }
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    changed.then_some(out)
+}
+
 /// Applies configured regex rules to the command and bounded candidate
 /// commands inside wrappers, quoted scripts, and shell segments. Exhausting
 /// any analysis limit blocks the command, so deeply nested input cannot skip
@@ -354,10 +452,55 @@ pub(super) fn command_matches_regex(cmd: &str, re: &regex::Regex) -> bool {
         "timeout",
         "xargs",
     ];
-    let wrapper_mentions = cmd
-        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
-        .filter(|word| wrapper_names.contains(&word.to_ascii_lowercase().as_str()))
-        .count();
+    // Count wrapper invocations at command-head positions (including chained `sh -c sh -c ...`
+    // and nested quoted shell strings) without counting ordinary prose mentions.
+    fn count_wrapper_heads(cmd: &str, wrapper_names: &[&str], depth: usize) -> usize {
+        if depth >= MAX_COMMAND_ANALYSIS_DEPTH {
+            return MAX_COMMAND_ANALYSIS_DEPTH;
+        }
+        let mut count = 0usize;
+        for segment in tokenize_command_segments(cmd) {
+            let mut expect_head = true;
+            let mut after_wrapper = false;
+            for token in segment {
+                if !expect_head {
+                    break;
+                }
+                let prog = normalize_program_token(&token);
+                if wrapper_names.contains(&prog.as_str()) {
+                    count += 1;
+                    after_wrapper = true;
+                    continue;
+                }
+                if after_wrapper {
+                    let is_flag = token.starts_with('-')
+                        || (token.starts_with('/')
+                            && token.len() >= 2
+                            && token.len() <= 3
+                            && token[1..].bytes().all(|b| b.is_ascii_alphabetic()));
+                    let is_env_assign = token.split_once('=').is_some_and(|(k, _)| {
+                        !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    });
+                    if is_flag || is_env_assign {
+                        continue;
+                    }
+                    if is_nested_command_candidate(&token, cmd) {
+                        count += count_wrapper_heads(&token, wrapper_names, depth + 1);
+                        // Keep scanning in case unmatched/sequential single quotes split another
+                        // wrapper head into the next token (`sh -c 'sh -c 'echo ok''`).
+                        continue;
+                    }
+                }
+                expect_head = false;
+            }
+            if count >= MAX_COMMAND_ANALYSIS_DEPTH {
+                return count;
+            }
+        }
+        count
+    }
+
+    let wrapper_mentions = count_wrapper_heads(cmd, &wrapper_names, 0);
     if wrapper_mentions >= MAX_COMMAND_ANALYSIS_DEPTH {
         return true;
     }
@@ -385,6 +528,14 @@ pub(super) fn command_matches_regex(cmd: &str, re: &regex::Regex) -> bool {
         }
         if re.is_match(cmd) {
             return true;
+        }
+        for clean in [false, true]
+            .into_iter()
+            .filter_map(|join| deobfuscate_command(cmd, join))
+        {
+            if re.is_match(&clean) {
+                return true;
+            }
         }
 
         let segments = tokenize_command_segments(cmd);
@@ -430,7 +581,18 @@ pub(super) fn command_matches_blocked(cmd: &str, blocked: &str) -> bool {
     }
 
     let mut budget = MAX_COMMAND_ANALYSIS_NODES;
-    match_blocked_command(cmd, blocked, 0, &mut budget)
+    if match_blocked_command(cmd, blocked, 0, &mut budget) {
+        return true;
+    }
+    for clean in [false, true]
+        .into_iter()
+        .filter_map(|join| deobfuscate_command(cmd, join))
+    {
+        if match_blocked_command(&clean, blocked, 0, &mut budget) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn match_blocked_command(
@@ -457,12 +619,24 @@ pub(super) fn match_blocked_command(
         return false;
     };
 
-    // Quoted or script payloads (e.g. `python -c "rm -rf /"`) are tokenized
-    // recursively so a destructive command hidden inside a string is still
-    // detected. The input must shrink and remain within the analysis budget.
+    // Quoted or script payloads (e.g. `python -c "rm -rf /"`, `subprocess.run(['rm','-rf','/'])`)
+    // are tokenized recursively so a destructive command hidden inside a string is still detected.
+    // The input must shrink and remain within the analysis budget.
     if segments.iter().flatten().any(|token| {
-        is_nested_command_candidate(token, cmd)
+        if is_nested_command_candidate(token, cmd)
             && match_blocked_command(token, blocked, depth + 1, budget)
+        {
+            return true;
+        }
+        if token.contains([',', '[', ']', '{', '}']) && token.len() < cmd.len() {
+            let spaced = token.replace([',', '[', ']', '{', '}'], " ");
+            if spaced.len() <= MAX_COMMAND_ANALYSIS_BYTES
+                && match_blocked_command(&spaced, blocked, depth + 1, budget)
+            {
+                return true;
+            }
+        }
+        false
     }) {
         return true;
     }
@@ -482,9 +656,16 @@ pub(super) fn match_blocked_command(
     let (blocked_flags, blocked_args) = split_flags_and_args(&blocked_program, &blocked_rest);
 
     for segment in segments {
+        let mut occurrences = 0;
         for (start, token) in segment.iter().enumerate() {
             if normalize_program_token(token) != blocked_program {
                 continue;
+            }
+            // Each one is compared with all that follows. No real command names its program this
+            // often, and thousands of them would keep moat busy for minutes.
+            occurrences += 1;
+            if occurrences > 32 {
+                return true;
             }
 
             let rest = expand_short_flags(&blocked_program, &segment[start + 1..]);

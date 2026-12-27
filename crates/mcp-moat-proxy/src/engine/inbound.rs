@@ -10,12 +10,75 @@ pub(super) struct Inbound<R, W> {
     pub no_prompt: bool,
     pub session_cache: Arc<Mutex<SessionApprovalCache>>,
     pub client_out_for_inbound: Arc<Mutex<W>>,
-    pub priority_tx_clone: tokio::sync::mpsc::Sender<String>,
-    pub normal_tx_clone: tokio::sync::mpsc::Sender<String>,
+    pub priority_tx_clone: tokio::sync::mpsc::Sender<QueuedLine>,
+    pub normal_tx_clone: tokio::sync::mpsc::Sender<QueuedLine>,
+    pub queue_budget: Arc<tokio::sync::Semaphore>,
+    pub priority_budget: Arc<tokio::sync::Semaphore>,
+    pub console_gate: Arc<tokio::sync::Semaphore>,
+    pub shutdown_cancel: Arc<AtomicBool>,
+    pub active_approvals: Arc<Mutex<ActiveApprovals>>,
     pub log_inbound: audit::AuditLogger,
     pub has_audit: bool,
     pub audit_failed_for_inbound: Arc<AtomicBool>,
     pub approval_tasks_inbound: Arc<Mutex<JoinSet<()>>>,
+}
+
+/// True if a number in `value` is not written in `line` as moat reads it.
+fn has_rounded_number(value: &serde_json::Value, line: &str) -> bool {
+    match value {
+        serde_json::Value::Number(number) => number.is_f64() && !line.contains(&number.to_string()),
+        serde_json::Value::Array(items) => items.iter().any(|v| has_rounded_number(v, line)),
+        serde_json::Value::Object(map) => map.values().any(|v| has_rounded_number(v, line)),
+        _ => false,
+    }
+}
+
+async fn send_queued<W: AsyncWrite + Unpin>(
+    tx: &tokio::sync::mpsc::Sender<QueuedLine>,
+    budget: &Arc<tokio::sync::Semaphore>,
+    client_out: &Arc<Mutex<W>>,
+    req_id: Option<serde_json::Value>,
+    line: String,
+) -> bool {
+    let cost = line_cost_kib(line.len());
+    let Ok(permit) = Arc::clone(budget).acquire_many_owned(cost).await else {
+        return false;
+    };
+    send_line(tx, permit, client_out, req_id, line).await
+}
+
+/// Queues a line whose budget is already reserved. If the server is gone, the client is told.
+async fn send_line<W: AsyncWrite + Unpin>(
+    tx: &tokio::sync::mpsc::Sender<QueuedLine>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    client_out: &Arc<Mutex<W>>,
+    req_id: Option<serde_json::Value>,
+    line: String,
+) -> bool {
+    if tx
+        .send(QueuedLine {
+            line,
+            _permit: permit,
+        })
+        .await
+        .is_err()
+    {
+        if let Some(id) = req_id {
+            let err_resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32603,
+                    "message": "Request not forwarded: wrapped server closed its input stream"
+                }
+            });
+            let mut out = client_out.lock().await;
+            let _ = out.write_all(format!("{err_resp}\n").as_bytes()).await;
+            let _ = out.flush().await;
+        }
+        return false;
+    }
+    true
 }
 
 pub(super) async fn run<R, W>(inbound: Inbound<R, W>)
@@ -32,6 +95,11 @@ where
         client_out_for_inbound,
         priority_tx_clone,
         normal_tx_clone,
+        queue_budget,
+        priority_budget,
+        console_gate,
+        shutdown_cancel,
+        active_approvals,
         log_inbound,
         has_audit,
         audit_failed_for_inbound,
@@ -40,6 +108,8 @@ where
     let mut framed_in = FramedRead::new(client_in, LossyLines::new());
     let mut ping_window_start = std::time::Instant::now();
     let mut ping_count_in_window = 0usize;
+    // Calls that wait for the operator have their own budget: they must not hold up the others.
+    let approval_budget = Arc::new(tokio::sync::Semaphore::new(QUEUE_BUDGET_KIB as usize));
     let audit_ok_flag = Arc::clone(&audit_failed_for_inbound);
     let audit_ok = move || !audit_ok_flag.load(Ordering::Acquire);
 
@@ -47,12 +117,13 @@ where
         {
             let mut tasks = approval_tasks_inbound.lock().await;
             while tasks.try_join_next().is_some() {}
+            active_approvals.lock().await.retain_finished();
         }
         match line_res {
             Ok(line) => {
-                // Some servers (Python) also end a line at a carriage return, and would read a
-                // part of this message as a message of its own that was never checked.
-                let line = line.replace('\r', " ");
+                // Some servers (Python) also end a line at CR or Unicode line separators, and
+                // would read part of this message as an unchecked second message.
+                let line = normalize_line_breaks(&line);
                 let line = repair_surrogates(&line);
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -122,7 +193,17 @@ where
                                 // a response gets no reply
                                 continue;
                             }
-                            let _ = normal_tx_clone.send(format!("{}\n", trimmed)).await;
+                            if !send_queued(
+                                &normal_tx_clone,
+                                &queue_budget,
+                                &client_out_for_inbound,
+                                None,
+                                format!("{}\n", trimmed),
+                            )
+                            .await
+                            {
+                                break;
+                            }
                             continue;
                         }
                         let (err_code, err_name) =
@@ -185,6 +266,20 @@ where
                 // Validate JSON-RPC 2.0 version
                 if req.jsonrpc != "2.0" {
                     warn!("Rejecting request with invalid jsonrpc version");
+                    if has_audit {
+                        log_inbound(
+                            AuditDirection::Inbound,
+                            req.method.clone(),
+                            None,
+                            None,
+                            Some(AuditDecision::Block {
+                                reason: "jsonrpc must be '2.0'".to_string(),
+                            }),
+                            None,
+                            Some(trimmed.to_string()),
+                            None,
+                        );
+                    }
                     if !req.is_notification() {
                         let err_resp = serde_json::json!({
                             "jsonrpc": "2.0",
@@ -235,16 +330,50 @@ where
                             reply_audit_failed(&client_out_for_inbound, req.id.clone()).await;
                             continue;
                         }
-                        let _ = priority_tx_clone.send(format!("{}\n", trimmed)).await;
+                        if !send_queued(
+                            &priority_tx_clone,
+                            &priority_budget,
+                            &client_out_for_inbound,
+                            req.id.clone(),
+                            format!("{}\n", trimmed),
+                        )
+                        .await
+                        {
+                            break;
+                        }
                     } else {
                         warn!("Excessive ping rate ({} pings/s); routing to normal queue to prevent priority starvation", ping_count_in_window);
                         if !audit_ok() {
                             reply_audit_failed(&client_out_for_inbound, req.id.clone()).await;
                             continue;
                         }
-                        let _ = normal_tx_clone.send(format!("{}\n", trimmed)).await;
+                        if !send_queued(
+                            &normal_tx_clone,
+                            &queue_budget,
+                            &client_out_for_inbound,
+                            req.id.clone(),
+                            format!("{}\n", trimmed),
+                        )
+                        .await
+                        {
+                            break;
+                        }
                     }
                     continue;
+                }
+
+                // Cancel any pending interactive approval matching `params.requestId`.
+                if req.method == "notifications/cancelled" {
+                    if let Some(cancel_id) = req
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("requestId"))
+                        .cloned()
+                    {
+                        if active_approvals.lock().await.cancel_by_id(&cancel_id) {
+                            debug!("Cancelled waiting operator approval for requestId");
+                        }
+                    }
                 }
 
                 // Tool-Call Interception & Policy Enforcement
@@ -305,7 +434,17 @@ where
                                 reply_audit_failed(&client_out_for_inbound, req.id.clone()).await;
                                 continue;
                             }
-                            let _ = normal_tx_clone.send(format!("{}\n", trimmed)).await;
+                            if !send_queued(
+                                &normal_tx_clone,
+                                &queue_budget,
+                                &client_out_for_inbound,
+                                req.id.clone(),
+                                format!("{}\n", trimmed),
+                            )
+                            .await
+                            {
+                                break;
+                            }
                         }
                         Decision::Block(reason) => {
                             if policy.config().monitor_mode {
@@ -331,7 +470,17 @@ where
                                         .await;
                                     continue;
                                 }
-                                let _ = normal_tx_clone.send(format!("{}\n", trimmed)).await;
+                                if !send_queued(
+                                    &normal_tx_clone,
+                                    &queue_budget,
+                                    &client_out_for_inbound,
+                                    req.id.clone(),
+                                    format!("{}\n", trimmed),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
                             } else {
                                 warn!("Blocked tool call '{}'", tool_call.name);
                                 if has_audit {
@@ -386,29 +535,47 @@ where
                                         .await;
                                     continue;
                                 }
-                                let _ = normal_tx_clone.send(format!("{}\n", trimmed)).await;
+                                if !send_queued(
+                                    &normal_tx_clone,
+                                    &queue_budget,
+                                    &client_out_for_inbound,
+                                    req.id.clone(),
+                                    format!("{}\n", trimmed),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
                                 continue;
                             }
 
                             // 1. Check Session Approval Cache first
                             let is_cmd = policy.extract_command_argument(&tool_call).is_some()
                                 || SessionApprovalCache::is_shell_tool(&tool_name);
+                            let is_git_change = policy.is_git_change_call(&tool_call);
                             let is_protected_target = target_path
                                 .as_ref()
                                 .map(|p| policy.is_protected_target(p))
                                 .unwrap_or(false)
                                 || action_summary.contains("protected configuration");
+                            let is_write_call = policy.is_write_call(&tool_call);
                             let is_require_approval_write =
-                                (policy.config().require_approval_on_write
-                                    && policy.is_modifying_tool(&tool_name))
+                                (policy.config().require_approval_on_write && is_write_call)
                                     || (PolicyEngine::is_browser_output_tool(&tool_name)
                                         && target_path.is_some());
                             let cached_action = format!("{tool_name}\0{action_summary}");
+                            let is_action_scoped = is_cmd
+                                || is_protected_target
+                                || is_git_change
+                                || (!policy.is_listed_allowed(&tool_name)
+                                    && is_write_call
+                                    && policy.is_non_file_tool(&tool_name));
                             // A tool without files ignores a path the agent adds. An approval bound
                             // to it would allow every later call, so there is none for the session.
                             let saves_to_file = PolicyEngine::is_browser_output_tool(&tool_name)
                                 || ["browser_take_screenshot", "browser_pdf_save"]
-                                    .contains(&tool_name.as_str());
+                                    .iter()
+                                    .any(|n| tool_name.eq_ignore_ascii_case(n));
                             let canonical_write_targets = if is_require_approval_write
                                 && (saves_to_file || !policy.is_non_file_tool(&tool_name))
                             {
@@ -421,12 +588,34 @@ where
                             } else {
                                 Vec::new()
                             };
-                            let write_cache_key = if is_cmd {
+                            // The order of several paths matters: `move_file` back is another action.
+                            let is_action_scoped =
+                                is_action_scoped || canonical_write_targets.len() > 1;
+                            let write_cache_key = if is_action_scoped {
                                 cached_action.clone()
                             } else {
                                 tool_name.clone()
                             };
+                            let scope_label = if is_require_approval_write {
+                                if canonical_write_targets.is_empty() {
+                                    "one call only - no target path"
+                                } else if is_action_scoped {
+                                    "this exact call this session"
+                                } else {
+                                    "this tool + target path this session"
+                                }
+                            } else if is_action_scoped {
+                                "this exact call this session"
+                            } else {
+                                "this tool this session"
+                            };
 
+                            // A number that JSON readers round (`18446744073709551616`) would make
+                            // different calls look the same.
+                            let has_rounded_number = tool_call
+                                .arguments
+                                .as_ref()
+                                .is_some_and(|args| has_rounded_number(args, trimmed));
                             let is_already_approved = {
                                 let cache = session_cache.lock().await;
                                 if is_require_approval_write {
@@ -434,7 +623,7 @@ where
                                         &write_cache_key,
                                         &canonical_write_targets,
                                     )
-                                } else if is_cmd || is_protected_target {
+                                } else if is_action_scoped {
                                     cache.is_action_allowed(&cached_action)
                                 } else {
                                     cache.is_allowed(&tool_name, Some(&action_summary))
@@ -463,7 +652,17 @@ where
                                         .await;
                                     continue;
                                 }
-                                let _ = normal_tx_clone.send(format!("{}\n", trimmed)).await;
+                                if !send_queued(
+                                    &normal_tx_clone,
+                                    &queue_budget,
+                                    &client_out_for_inbound,
+                                    req.id.clone(),
+                                    format!("{}\n", trimmed),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
                                 continue;
                             }
 
@@ -489,6 +688,14 @@ where
 
                             info!("Requesting operator approval for tool: {}", tool_name);
                             let console_ref = Arc::clone(&console);
+                            let console_gate_ref = Arc::clone(&console_gate);
+                            let shutdown_cancel_ref = Arc::clone(&shutdown_cancel);
+                            let active_approvals_ref = Arc::clone(&active_approvals);
+                            let cancel_flag = Arc::new(AtomicBool::new(false));
+                            let cancel_flag_task = Arc::clone(&cancel_flag);
+                            let req_id_for_map = req.id.clone();
+                            let req_id_for_cleanup = req.id.clone();
+                            let approval_token = active_approvals.lock().await.next_token();
                             let no_prompt_ref = no_prompt;
                             let session_cache_ref = Arc::clone(&session_cache);
                             let normal_tx_approval = normal_tx_clone.clone();
@@ -496,6 +703,7 @@ where
                             let req_id = req.id.clone();
                             let is_notification = req.is_notification();
                             let forward_line = format!("{}\n", trimmed);
+                            let approval_cost = line_cost_kib(forward_line.len());
                             let tool_name_cloned = tool_name.clone();
                             let action_summary_clone = action_summary.clone();
                             let cached_action_for_prompt = cached_action.clone();
@@ -526,30 +734,46 @@ where
                                 }
                             }));
 
-                            // Every waiting approval holds a thread. Without a limit, a flood of
-                            // calls would stop all other traffic.
-                            if approval_tasks_inbound.lock().await.len() >= MAX_WAITING_APPROVALS {
-                                approval_audit.finish("Deny");
-                                if !is_notification {
-                                    let error_resp = JsonRpcResponse::tool_error_result(
-                                        req_id,
-                                        "Too many calls are waiting for approval",
-                                    );
-                                    if let Ok(resp_json) = serde_json::to_string(&error_resp) {
-                                        let mut out = client_out_approval.lock().await;
-                                        let _ = out
-                                            .write_all(format!("{resp_json}\n").as_bytes())
-                                            .await;
-                                        let _ = out.flush().await;
+                            // Every waiting approval holds memory/queue slots. Limit count AND bytes.
+                            let approval_permit = match (
+                                approval_tasks_inbound.lock().await.len() < MAX_WAITING_APPROVALS,
+                                Arc::clone(&approval_budget).try_acquire_many_owned(approval_cost),
+                            ) {
+                                (true, Ok(permit)) => permit,
+                                _ => {
+                                    approval_audit.finish("Deny");
+                                    if !is_notification {
+                                        let error_resp = JsonRpcResponse::tool_error_result(
+                                            req_id,
+                                            "Too many calls are waiting for approval",
+                                        );
+                                        if let Ok(resp_json) = serde_json::to_string(&error_resp) {
+                                            let mut out = client_out_approval.lock().await;
+                                            let _ = out
+                                                .write_all(format!("{resp_json}\n").as_bytes())
+                                                .await;
+                                            let _ = out.flush().await;
+                                        }
                                     }
+                                    continue;
                                 }
-                                continue;
-                            }
+                            };
 
-                            approval_tasks_inbound.lock().await.spawn(async move {
+                            let abort_handle = approval_tasks_inbound.lock().await.spawn(async move {
+                                // Only one blocking thread ever waits on the console at a time.
+                                let Ok(console_turn) = console_gate_ref.acquire().await else {
+                                    return;
+                                };
                                 let session_cache_for_prompt = Arc::clone(&session_cache_ref);
                                 let tool_name_for_prompt = tool_name_cloned.clone();
                                 let action_summary_for_prompt = action_summary_clone.clone();
+                                let cancel_for_blocking = Arc::clone(&cancel_flag_task);
+                                let shutdown_for_blocking = Arc::clone(&shutdown_cancel_ref);
+
+                                enum PromptOutcome {
+                                    SessionCacheHit,
+                                    Decision(ApprovalDecision, crate::DenyCause),
+                                }
 
                                 let (reply, decision) = oneshot::channel();
                                 tokio::task::spawn_blocking(move || {
@@ -572,14 +796,14 @@ where
 
                                     // Re-check session cache after acquiring console lock:
                                     // A concurrent request might have been approved with AllowAlways in the meantime!
-                                    {
+                                    let clears_at_prompt = {
                                         let cache = session_cache_for_prompt.blocking_lock();
                                         let allowed = if is_require_approval_write {
                                             cache.is_write_target_set_allowed(
                                                 &write_cache_key_for_prompt,
                                                 &canonical_write_targets_for_prompt,
                                             )
-                                        } else if is_cmd || is_protected_target {
+                                        } else if is_action_scoped {
                                             cache.is_action_allowed(&cached_action_for_prompt)
                                         } else {
                                             cache.is_allowed(
@@ -588,22 +812,33 @@ where
                                             )
                                         };
                                         if allowed {
-                                            let _ = reply.send((
-                                                ApprovalDecision::AllowAlways,
-                                                crate::DenyCause::OperatorRejected,
-                                            ));
+                                            let _ = reply.send(PromptOutcome::SessionCacheHit);
                                             return;
                                         }
-                                    }
+                                        cache.clears()
+                                    };
 
-                                    // Shutdown drops the receiver even if this worker is already running.
-                                    if reply.is_closed() {
+                                    // Shutdown or cancellation drops the receiver or sets the flag.
+                                    if reply.is_closed()
+                                        || cancel_for_blocking.load(Ordering::Acquire)
+                                        || shutdown_for_blocking.load(Ordering::Acquire)
+                                    {
                                         return;
                                     }
+                                    let combined_cancel = AtomicBool::new(false);
                                     let outcome = if let Some(c) = guard.as_mut() {
-                                        match c.ask_approval_detailed(
+                                        // Share the request cancellation flag directly; check shutdown too.
+                                        let active_flag = if shutdown_for_blocking.load(Ordering::Acquire) {
+                                            combined_cancel.store(true, Ordering::Release);
+                                            &combined_cancel
+                                        } else {
+                                            cancel_for_blocking.as_ref()
+                                        };
+                                        match c.ask_approval_detailed_cancellable(
                                             &action_summary_clone,
                                             diff_preview.as_deref(),
+                                            scope_label,
+                                            active_flag,
                                         ) {
                                             Ok(d) => (d, crate::DenyCause::OperatorRejected),
                                             Err(_) => (
@@ -616,48 +851,77 @@ where
                                     } else {
                                         (ApprovalDecision::Deny, crate::DenyCause::NoTerminal)
                                     };
-                                    let _ = reply.send(outcome);
+                                    // Store AllowAlways BEFORE releasing `console_ref` so the next waiter sees it.
+                                    if outcome.0 == ApprovalDecision::AllowAlways && !reply.is_closed()
+                                    {
+                                        let mut cache = session_cache_for_prompt.blocking_lock();
+                                        if cache.clears() != clears_at_prompt || has_rounded_number {
+                                            // The tools changed while the prompt was open, or
+                                            // the call is not exact: it counts for this call only.
+                                        } else if is_require_approval_write {
+                                            cache.allow_write_target_set(
+                                                &write_cache_key_for_prompt,
+                                                &canonical_write_targets_for_prompt,
+                                            );
+                                        } else if is_action_scoped {
+                                            cache.allow_action(&cached_action_for_prompt);
+                                        } else {
+                                            cache.allow_always(
+                                                &tool_name_for_prompt,
+                                                Some(&action_summary_for_prompt),
+                                            );
+                                        }
+                                    }
+                                    let _ = reply.send(PromptOutcome::Decision(outcome.0, outcome.1));
                                 });
-                                let (decision, deny_cause) = decision.await.unwrap_or((
+                                let outcome = decision.await.unwrap_or(PromptOutcome::Decision(
                                     ApprovalDecision::Deny,
                                     crate::DenyCause::NoTerminal,
                                 ));
+                                drop(console_turn);
+                                active_approvals_ref
+                                    .lock()
+                                    .await
+                                    .remove(approval_token, req_id_for_cleanup.as_ref());
+
+                                let (decision, deny_cause, audit_label) = match outcome {
+                                    PromptOutcome::SessionCacheHit => (
+                                        ApprovalDecision::AllowOnce,
+                                        crate::DenyCause::OperatorRejected,
+                                        "SessionCache",
+                                    ),
+                                    PromptOutcome::Decision(ApprovalDecision::AllowOnce, cause) => {
+                                        (ApprovalDecision::AllowOnce, cause, "AllowOnce")
+                                    }
+                                    PromptOutcome::Decision(ApprovalDecision::AllowAlways, cause) => {
+                                        (ApprovalDecision::AllowAlways, cause, "AllowAlways")
+                                    }
+                                    PromptOutcome::Decision(ApprovalDecision::Deny, cause) => {
+                                        (ApprovalDecision::Deny, cause, "Deny")
+                                    }
+                                };
 
                                 match decision {
-                                    ApprovalDecision::AllowOnce => {
-                                        approval_audit.finish("AllowOnce");
+                                    ApprovalDecision::AllowOnce | ApprovalDecision::AllowAlways => {
+                                        if decision == ApprovalDecision::AllowAlways {
+                                            info!(
+                                                "Added tool/action for '{}' to session approval cache",
+                                                tool_name_cloned
+                                            );
+                                        }
+                                        // The record first: without it nothing is forwarded.
+                                        approval_audit.finish(audit_label);
                                         if audit_failed_for_approval.load(Ordering::Acquire) {
                                             reply_audit_failed(&client_out_approval, req_id).await;
                                         } else {
-                                            let _ = normal_tx_approval.send(forward_line).await;
-                                        }
-                                    }
-                                    ApprovalDecision::AllowAlways => {
-                                        {
-                                            let mut cache = session_cache_ref.lock().await;
-                                            if is_require_approval_write {
-                                                cache.allow_write_target_set(
-                                                    &write_cache_key,
-                                                    &canonical_write_targets,
-                                                );
-                                            } else if is_cmd || is_protected_target {
-                                                cache.allow_action(&cached_action);
-                                            } else {
-                                                cache.allow_always(
-                                                    &tool_name_cloned,
-                                                    Some(&action_summary),
-                                                );
-                                            }
-                                        }
-                                        info!(
-                                            "Added tool/action for '{}' to session approval cache",
-                                            tool_name_cloned
-                                        );
-                                        approval_audit.finish("AllowAlways");
-                                        if audit_failed_for_approval.load(Ordering::Acquire) {
-                                            reply_audit_failed(&client_out_approval, req_id).await;
-                                        } else {
-                                            let _ = normal_tx_approval.send(forward_line).await;
+                                            send_line(
+                                                &normal_tx_approval,
+                                                approval_permit,
+                                                &client_out_approval,
+                                                req_id,
+                                                forward_line,
+                                            )
+                                            .await;
                                         }
                                     }
                                     ApprovalDecision::Deny => {
@@ -686,25 +950,208 @@ where
                                     }
                                 }
                             });
+                            active_approvals.lock().await.insert(
+                                approval_token,
+                                req_id_for_map,
+                                abort_handle,
+                                cancel_flag,
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                // `completion/complete` is always checked fail-closed (never falls through to
+                // `method_allowed`).
+                if req.method == "completion/complete" {
+                    let check = match parse_completion_request(req.params.as_ref()) {
+                        Ok(c) => c,
+                        Err(msg) => {
+                            if has_audit {
+                                log_inbound(
+                                    AuditDirection::Inbound,
+                                    req.method.clone(),
+                                    None,
+                                    None,
+                                    Some(AuditDecision::Block {
+                                        reason: msg.clone(),
+                                    }),
+                                    None,
+                                    Some(trimmed.to_string()),
+                                    None,
+                                );
+                            }
+                            if !req.is_notification() {
+                                let err_resp = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req.id,
+                                    "error": {
+                                        "code": -32602,
+                                        "message": msg
+                                    }
+                                });
+                                let mut out = client_out_for_inbound.lock().await;
+                                let _ = out.write_all(format!("{}\n", err_resp).as_bytes()).await;
+                                let _ = out.flush().await;
+                            }
+                            continue;
+                        }
+                    };
+                    let mut decision = Decision::Allow;
+                    if let Some(uri) = &check.resource_uri {
+                        let d = policy.evaluate_resource_read(uri);
+                        if d != Decision::Allow {
+                            decision = d;
+                        }
+                    }
+                    if decision == Decision::Allow {
+                        for call in &check.prompt_calls {
+                            let d = policy.evaluate_prompt_get(call);
+                            if d != Decision::Allow {
+                                decision = d;
+                                break;
+                            }
+                        }
+                    }
+                    let target_uri = check
+                        .resource_uri
+                        .clone()
+                        .or_else(|| check.prompt_calls.first().map(|c| c.name.clone()));
+                    match decision {
+                        Decision::Allow => {
+                            if has_audit {
+                                log_inbound(
+                                    AuditDirection::Inbound,
+                                    req.method.clone(),
+                                    None,
+                                    target_uri,
+                                    Some(AuditDecision::Allow),
+                                    None,
+                                    Some(trimmed.to_string()),
+                                    None,
+                                );
+                            }
+                            if !audit_ok() {
+                                reply_audit_failed(&client_out_for_inbound, req.id.clone()).await;
+                                continue;
+                            }
+                            if !send_queued(
+                                &normal_tx_clone,
+                                &queue_budget,
+                                &client_out_for_inbound,
+                                req.id.clone(),
+                                format!("{}\n", trimmed),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        Decision::Block(reason) => {
+                            if policy.config().monitor_mode {
+                                eprintln!(
+                                    "[mcp-moat:MONITOR] Simulated BLOCK for completion request ({}). Forwarding request.",
+                                    block_category(&reason)
+                                );
+                                if has_audit {
+                                    log_inbound(
+                                        AuditDirection::Inbound,
+                                        req.method.clone(),
+                                        None,
+                                        target_uri,
+                                        Some(AuditDecision::Block { reason }),
+                                        Some("MonitorForwarded".to_string()),
+                                        Some(trimmed.to_string()),
+                                        None,
+                                    );
+                                }
+                                if !audit_ok() {
+                                    reply_audit_failed(&client_out_for_inbound, req.id.clone())
+                                        .await;
+                                    continue;
+                                }
+                                if !send_queued(
+                                    &normal_tx_clone,
+                                    &queue_budget,
+                                    &client_out_for_inbound,
+                                    req.id.clone(),
+                                    format!("{}\n", trimmed),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            } else {
+                                if has_audit {
+                                    log_inbound(
+                                        AuditDirection::Inbound,
+                                        req.method.clone(),
+                                        None,
+                                        target_uri,
+                                        Some(AuditDecision::Block {
+                                            reason: reason.clone(),
+                                        }),
+                                        None,
+                                        Some(trimmed.to_string()),
+                                        None,
+                                    );
+                                }
+                                if !req.is_notification() {
+                                    let err_resp = serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req.id,
+                                        "error": {
+                                            "code": -32001,
+                                            "message": format!("Policy violation: {}", reason)
+                                        }
+                                    });
+                                    let mut out = client_out_for_inbound.lock().await;
+                                    let _ =
+                                        out.write_all(format!("{}\n", err_resp).as_bytes()).await;
+                                    let _ = out.flush().await;
+                                }
+                            }
+                        }
+                        Decision::AskOperator { action_summary, .. } => {
+                            if has_audit {
+                                log_inbound(
+                                    AuditDirection::Inbound,
+                                    req.method.clone(),
+                                    None,
+                                    target_uri,
+                                    Some(AuditDecision::AskOperator {
+                                        summary: action_summary.clone(),
+                                    }),
+                                    Some("Deny".to_string()),
+                                    Some(trimmed.to_string()),
+                                    None,
+                                );
+                            }
+                            if !req.is_notification() {
+                                let err_resp = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req.id,
+                                    "error": {
+                                        "code": -32002,
+                                        "message": format!("Access denied: {}", action_summary)
+                                    }
+                                });
+                                let mut out = client_out_for_inbound.lock().await;
+                                let _ = out.write_all(format!("{}\n", err_resp).as_bytes()).await;
+                                let _ = out.flush().await;
+                            }
                         }
                     }
                     continue;
                 }
 
                 // Resource-Call Interception & Policy Enforcement (resources/read,
-                // resources/subscribe), and prompts/get, where `uri` holds the prompt name. A server
-                // can read a folder to complete a path, so completion/complete is checked like
-                // the prompt.
+                // resources/subscribe), and prompts/get, where `uri` holds the prompt name.
                 let is_prompt = req.method == "prompts/get";
-                let completion = (req.method == "completion/complete")
-                    .then(|| completion_arguments(req.params.as_ref()?))
-                    .flatten();
-                if is_prompt || completion.is_some() || req.is_resource_call() {
-                    let prompt = completion.map(Some).or_else(|| {
-                        is_prompt.then(|| {
-                            req.params.clone().and_then(|p| {
-                                serde_json::from_value::<mcp_moat_core::ToolCallParams>(p).ok()
-                            })
+                if is_prompt || req.is_resource_call() {
+                    let prompt = is_prompt.then(|| {
+                        req.params.clone().and_then(|p| {
+                            serde_json::from_value::<mcp_moat_core::ToolCallParams>(p).ok()
                         })
                     });
                     let parsed = match &prompt {
@@ -780,7 +1227,17 @@ where
                                 reply_audit_failed(&client_out_for_inbound, req.id.clone()).await;
                                 continue;
                             }
-                            let _ = normal_tx_clone.send(format!("{}\n", trimmed)).await;
+                            if !send_queued(
+                                &normal_tx_clone,
+                                &queue_budget,
+                                &client_out_for_inbound,
+                                req.id.clone(),
+                                format!("{}\n", trimmed),
+                            )
+                            .await
+                            {
+                                break;
+                            }
                         }
                         Decision::Block(reason) => {
                             if policy.config().monitor_mode {
@@ -807,7 +1264,17 @@ where
                                         .await;
                                     continue;
                                 }
-                                let _ = normal_tx_clone.send(format!("{}\n", trimmed)).await;
+                                if !send_queued(
+                                    &normal_tx_clone,
+                                    &queue_budget,
+                                    &client_out_for_inbound,
+                                    req.id.clone(),
+                                    format!("{}\n", trimmed),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
                             } else {
                                 warn!("Blocking resource request");
                                 if has_audit {
@@ -865,7 +1332,17 @@ where
                                         .await;
                                     continue;
                                 }
-                                let _ = normal_tx_clone.send(format!("{}\n", trimmed)).await;
+                                if !send_queued(
+                                    &normal_tx_clone,
+                                    &queue_budget,
+                                    &client_out_for_inbound,
+                                    req.id.clone(),
+                                    format!("{}\n", trimmed),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
                             } else {
                                 warn!("Rejecting unapproved resource access");
                                 if has_audit {
@@ -963,7 +1440,17 @@ where
                     reply_audit_failed(&client_out_for_inbound, req.id.clone()).await;
                     continue;
                 }
-                let _ = normal_tx_clone.send(format!("{}\n", trimmed)).await;
+                if !send_queued(
+                    &normal_tx_clone,
+                    &queue_budget,
+                    &client_out_for_inbound,
+                    req.id.clone(),
+                    format!("{}\n", trimmed),
+                )
+                .await
+                {
+                    break;
+                }
             }
             Err(LinesCodecError::MaxLineLengthExceeded) => {
                 warn!("Rejecting frame exceeding 16MB frame limit");
@@ -982,6 +1469,11 @@ where
                     );
                 }
 
+                if !audit_ok() {
+                    reply_audit_failed(&client_out_for_inbound, Some(serde_json::Value::Null))
+                        .await;
+                    break;
+                }
                 let err_resp = serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": null,
@@ -993,6 +1485,7 @@ where
                 let mut out = client_out_for_inbound.lock().await;
                 let _ = out.write_all(format!("{}\n", err_resp).as_bytes()).await;
                 let _ = out.flush().await;
+                break;
             }
             Err(e) => {
                 warn!("I/O or framing error from client input: {}", e);
@@ -1007,8 +1500,9 @@ where
                 let mut out = client_out_for_inbound.lock().await;
                 let _ = out.write_all(format!("{}\n", err_resp).as_bytes()).await;
                 let _ = out.flush().await;
+                break;
             }
         }
     }
-    cancel_approval_tasks(&approval_tasks_inbound).await;
+    cancel_approval_tasks(&approval_tasks_inbound, &active_approvals, &shutdown_cancel).await;
 }

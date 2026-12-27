@@ -113,7 +113,7 @@ pub struct PolicyConfig {
     #[serde(default)]
     pub dlp_base64_heuristic: bool,
 
-    /// Named presets for specific MCP server types (filesystem, git, fetch, sqlite, memory)
+    /// Named presets for specific MCP server types (filesystem, git, fetch, sqlite, memory, postgres, playwright)
     #[serde(default)]
     pub presets: HashMap<String, PresetConfig>,
 }

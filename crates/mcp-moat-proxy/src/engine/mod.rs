@@ -13,7 +13,7 @@ use tracing::{debug, error, info, warn};
 
 use mcp_moat_core::audit::{AuditChain, AuditDecision, AuditDirection, AuditLevel};
 use mcp_moat_core::{
-    completion_arguments, id_of_long_message, is_client_response, parse_client_message,
+    id_of_long_message, is_client_response, parse_client_message, parse_completion_request,
     repair_surrogates, Decision, DlpEngine, JsonRpcResponse, PolicyEngine, TokenOptimizer,
 };
 use mcp_moat_tty::{ApprovalDecision, DirectConsole, SessionApprovalCache};
@@ -182,7 +182,7 @@ impl ProxyServer {
             .map_err(|e| anyhow::anyhow!("Failed to spawn wrapped command '{}': {}", command, e))?;
         let mut child_command = Command::new(executable);
         mcp_moat_core::child_env::configure_child(child_command.as_std_mut(), self.policy.config());
-        #[cfg(windows)]
+        #[cfg(any(unix, windows))]
         crate::process::prepare(&mut child_command);
         let mut child = child_command
             .args(args)
@@ -191,9 +191,9 @@ impl ProxyServer {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| anyhow::anyhow!("Failed to spawn wrapped command '{}': {}", command, e))?;
-        #[cfg(windows)]
-        let _child_job = match crate::process::attach_and_resume(&mut child) {
-            Ok(job) => job,
+        #[cfg(any(unix, windows))]
+        let mut child_job = match crate::process::attach_and_resume(&mut child) {
+            Ok(job) => Some(job),
             Err(error) => {
                 let _ = child.wait().await;
                 return Err(error.into());
@@ -214,8 +214,13 @@ impl ProxyServer {
         let client_out_writer = Arc::new(Mutex::new(client_out));
 
         // Child stdin writer with a priority lane so keepalive pings are not stuck behind slow tool calls.
-        let (priority_tx, priority_rx) = tokio::sync::mpsc::channel::<String>(100);
-        let (normal_tx, normal_rx) = tokio::sync::mpsc::channel::<String>(1000);
+        let (priority_tx, priority_rx) = tokio::sync::mpsc::channel::<QueuedLine>(100);
+        let (normal_tx, normal_rx) = tokio::sync::mpsc::channel::<QueuedLine>(1000);
+        let queue_budget = Arc::new(tokio::sync::Semaphore::new(QUEUE_BUDGET_KIB as usize));
+        let priority_budget = Arc::new(tokio::sync::Semaphore::new(QUEUE_BUDGET_KIB as usize));
+        let console_gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let shutdown_cancel = Arc::new(AtomicBool::new(false));
+        let active_approvals = Arc::new(Mutex::new(ActiveApprovals::new()));
 
         let child_stdin_handle = tokio::spawn(framing::write_child_stdin(
             child_stdin,
@@ -244,6 +249,7 @@ impl ProxyServer {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
+        let session_cache_for_outbound = Arc::clone(&session_cache);
         let client_out_for_inbound = Arc::clone(&client_out_writer);
         let priority_tx_clone = priority_tx.clone();
         let normal_tx_clone = normal_tx.clone();
@@ -262,6 +268,11 @@ impl ProxyServer {
             client_out_for_inbound,
             priority_tx_clone,
             normal_tx_clone,
+            queue_budget: Arc::clone(&queue_budget),
+            priority_budget: Arc::clone(&priority_budget),
+            console_gate: Arc::clone(&console_gate),
+            shutdown_cancel: Arc::clone(&shutdown_cancel),
+            active_approvals: Arc::clone(&active_approvals),
             log_inbound,
             has_audit,
             audit_failed_for_inbound,
@@ -279,6 +290,7 @@ impl ProxyServer {
             client_out_for_outbound,
             dlp_for_stdout,
             policy_for_stdout,
+            session_cache_for_outbound,
             log_outbound,
             Arc::clone(&delivery),
         ));
@@ -305,9 +317,11 @@ impl ProxyServer {
         let exit_code = tokio::select! {
             status_res = child.wait() => {
                 let status = status_res?;
+                #[cfg(any(unix, windows))]
+                child_job.take();
                 inbound_handle.abort();
                 child_stdin_handle.abort();
-                complete &= outbound::finish(&mut outbound_handle, &delivery, stop_signal()).await;
+                complete &= outbound::finish(&mut outbound_handle, &delivery, crate::stop_signal()).await;
                 if !matches!(tokio::time::timeout(Duration::from_millis(500), &mut stderr_handle).await, Ok(Ok(()))) { stderr_handle.abort(); complete = false; }
                 exit_code_after(get_exit_code(status), &delivery)
             }
@@ -347,7 +361,9 @@ impl ProxyServer {
                         }
                     }
                 };
-                complete &= outbound::finish(&mut outbound_handle, &delivery, stop_signal()).await;
+                #[cfg(any(unix, windows))]
+                child_job.take();
+                complete &= outbound::finish(&mut outbound_handle, &delivery, crate::stop_signal()).await;
                 if !matches!(tokio::time::timeout(Duration::from_millis(500), &mut stderr_handle).await, Ok(Ok(()))) { stderr_handle.abort(); complete = false; }
                 exit_code_after(exit_code, &delivery)
             }
@@ -372,6 +388,8 @@ impl ProxyServer {
                         1
                     }
                 };
+                #[cfg(any(unix, windows))]
+                child_job.take();
                 if !matches!(tokio::time::timeout(Duration::from_millis(500), &mut stderr_handle).await, Ok(Ok(()))) { stderr_handle.abort(); complete = false; }
                 exit_code
             }
@@ -383,6 +401,8 @@ impl ProxyServer {
                 child_stdin_handle.abort();
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                #[cfg(any(unix, windows))]
+                child_job.take();
                 if !matches!(tokio::time::timeout(Duration::from_millis(500), &mut stderr_handle).await, Ok(Ok(()))) { stderr_handle.abort(); complete = false; }
                 130
             }
@@ -394,6 +414,8 @@ impl ProxyServer {
                 child_stdin_handle.abort();
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                #[cfg(any(unix, windows))]
+                child_job.take();
                 if !matches!(tokio::time::timeout(Duration::from_millis(500), &mut stderr_handle).await, Ok(Ok(()))) { stderr_handle.abort(); complete = false; }
                 143
             }
@@ -403,20 +425,20 @@ impl ProxyServer {
             inbound_handle.abort();
             let _ = inbound_handle.await;
         }
-        cancel_approval_tasks(&approval_tasks).await;
+        cancel_approval_tasks(&approval_tasks, &active_approvals, &shutdown_cancel).await;
 
-        if complete
-            && !log_event(
-                AuditDirection::Internal,
-                "session_end".into(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-        {
+        if !complete {
+            warn!("Session did not shut down cleanly; audit session_end seal omitted");
+        } else if !log_event(
+            AuditDirection::Internal,
+            "session_end".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ) {
             return Err(anyhow::anyhow!("Audit session end could not be written"));
         }
         Ok(exit_code)
@@ -446,7 +468,7 @@ async fn wait_for_end<T>(
     delivery: &outbound::Delivery,
 ) -> End<T> {
     let mut end = std::pin::pin!(end);
-    let mut stop = std::pin::pin!(stop_signal());
+    let mut stop = std::pin::pin!(crate::stop_signal());
     let mut patience = outbound::Patience::new(delivery);
     loop {
         tokio::select! {
@@ -454,14 +476,6 @@ async fn wait_for_end<T>(
             code = &mut stop => return Stopped(code),
             _ = tokio::time::sleep(outbound::Patience::TICK) => if patience.is_over(6, 20) { return TimedOut },
         }
-    }
-}
-
-/// The exit code for the signal, as in the rest of the session.
-async fn stop_signal() -> i32 {
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => 130,
-        _ = crate::wait_for_sigterm() => 143,
     }
 }
 
@@ -499,6 +513,8 @@ mod hardening_tests {
         let completed_in_task = Arc::clone(&completed);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let tasks = Mutex::new(JoinSet::new());
+        let active = Mutex::new(ActiveApprovals::new());
+        let shutdown_cancel = AtomicBool::new(false);
         tasks.lock().await.spawn(async move {
             let _ = started_tx.send(());
             std::future::pending::<()>().await;
@@ -506,9 +522,12 @@ mod hardening_tests {
         });
         started_rx.await.unwrap();
 
-        tokio::time::timeout(Duration::from_millis(100), cancel_approval_tasks(&tasks))
-            .await
-            .expect("approval task cancellation must not wait for the prompt");
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            cancel_approval_tasks(&tasks, &active, &shutdown_cancel),
+        )
+        .await
+        .expect("approval task cancellation must not wait for the prompt");
         assert!(
             tasks.lock().await.is_empty(),
             "cancelled approval task must be joined"

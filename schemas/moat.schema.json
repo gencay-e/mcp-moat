@@ -131,7 +131,7 @@
     },
     "max_output_bytes": {
       "type": "integer",
-      "description": "Byte budget per text block of tool and resource output.",
+      "description": "Byte budget per tool and resource output (must be positive; 0 disables truncation).",
       "minimum": 0
     },
     "allowed_methods": {
@@ -153,14 +153,14 @@
       "items": {
         "type": "string"
       },
-      "description": "Extra files that need operator approval before a change. Relative paths resolve against the config file's folder."
+      "description": "Extra files or folders (protected recursively) that need operator approval before a change. '*' is not a wildcard. Relative paths resolve against the config file's folder."
     },
     "blocked_files": {
       "type": "array",
       "items": {
         "type": "string"
       },
-      "description": "Names of files and folders that no call may read or change. '*' stands for any characters."
+      "description": "Names of files and folders that no call may read or change (no '/', '\\', '?', or surrounding spaces). '*' stands for any characters."
     },
     "dlp_base64_heuristic": {
       "type": "boolean",
@@ -250,7 +250,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Argument keys that never hold paths, for every tool."
+          "description": "Argument keys that never hold paths, only for the tools named in this preset."
         },
         "custom_command_keys": {
           "type": "array",
@@ -265,7 +265,7 @@
         },
         "max_output_bytes": {
           "type": "integer",
-          "description": "Byte budget per text block of tool and resource output.",
+          "description": "Byte budget per tool and resource output (must be positive; 0 disables truncation).",
           "minimum": 0
         },
         "hidden_tools": {

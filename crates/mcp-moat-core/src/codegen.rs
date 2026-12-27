@@ -112,13 +112,46 @@ pub fn render(
 }
 
 const PYTHON_KEYWORDS: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
-    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
-    "with", "yield",
+    "False",
+    "None",
+    "True",
+    "and",
+    "as",
+    "assert",
+    "async",
+    "await",
+    "break",
+    "class",
+    "continue",
+    "def",
+    "del",
+    "elif",
+    "else",
+    "except",
+    "finally",
+    "for",
+    "from",
+    "global",
+    "if",
+    "import",
+    "in",
+    "is",
+    "lambda",
+    "nonlocal",
+    "not",
+    "or",
+    "pass",
+    "raise",
+    "return",
+    "try",
+    "while",
+    "with",
+    "yield",
+    "__debug__",
 ];
 
 const TS_KEYWORDS: &[&str] = &[
+    "arguments",
     "await",
     "break",
     "case",
@@ -132,6 +165,7 @@ const TS_KEYWORDS: &[&str] = &[
     "do",
     "else",
     "enum",
+    "eval",
     "export",
     "extends",
     "false",
@@ -192,18 +226,14 @@ const PYTHON_BUILTIN_TYPES: &[&str] = &[
 
 fn sanitize_python_ident(name: &str) -> String {
     let mut ident = sanitize_identifier(name);
-    if PYTHON_KEYWORDS.contains(&ident.as_str()) {
+    if PYTHON_KEYWORDS.contains(&ident.as_str()) || PYTHON_BUILTIN_TYPES.contains(&ident.as_str()) {
         ident.push('_');
     }
     ident
 }
 
 fn sanitize_python_fn_ident(name: &str) -> String {
-    let mut ident = sanitize_python_ident(name);
-    if PYTHON_BUILTIN_TYPES.contains(&ident.as_str()) {
-        ident.push('_');
-    }
-    ident
+    sanitize_python_ident(name)
 }
 
 fn sanitize_ts_fn_ident(name: &str) -> String {
@@ -641,7 +671,7 @@ fn render_typescript_sdk(tools: &[&Value]) -> String {
         let desc = tool
             .get("description")
             .and_then(|d| d.as_str())
-            .map(|d| compact_description(d, 120))
+            .map(|d| clean_text(&compact_description(d, 120)))
             .unwrap_or_default()
             .replace("*/", "* /");
 
@@ -650,7 +680,10 @@ fn render_typescript_sdk(tools: &[&Value]) -> String {
             comment_parts.push(desc);
         }
         if fn_name != raw_name {
-            comment_parts.push(format!("MCP tool: {}", raw_name.replace("*/", "* /")));
+            comment_parts.push(format!(
+                "MCP tool: {}",
+                clean_text(raw_name).replace("*/", "* /")
+            ));
         }
         if !comment_parts.is_empty() {
             lines.push(format!("  /** {} */", comment_parts.join(" | ")));
@@ -718,7 +751,7 @@ fn render_python_stubs(tools: &[&Value]) -> String {
         let desc = tool
             .get("description")
             .and_then(|d| d.as_str())
-            .map(|d| compact_description(d, 120))
+            .map(|d| clean_text(&compact_description(d, 120)))
             .unwrap_or_default();
 
         let (props_opt, required) = extract_schema_props(tool);
@@ -738,11 +771,7 @@ fn render_python_stubs(tools: &[&Value]) -> String {
                 let py_ident = &resolved_params[p_idx];
                 used_param_names.push(py_ident.clone());
                 if py_ident != k {
-                    renamed_params.push(format!(
-                        "# MCP param: {} -> {}",
-                        py_ident,
-                        k.replace(['\r', '\n'], " ")
-                    ));
+                    renamed_params.push(format!("# MCP param: {} -> {}", py_ident, clean_text(k)));
                 }
                 let py_ty = json_type_to_py(v, &mut uses_literal);
                 if required.contains(&k.as_str()) {
@@ -769,10 +798,7 @@ fn render_python_stubs(tools: &[&Value]) -> String {
         req_params.extend(opt_params);
         let sig = req_params.join(", ");
         if fn_name != raw_name {
-            body_lines.push(format!(
-                "# MCP tool: {}",
-                raw_name.replace(['\r', '\n'], " ")
-            ));
+            body_lines.push(format!("# MCP tool: {}", clean_text(raw_name)));
         }
         body_lines.extend(renamed_params);
         body_lines.push(format!("async def {}({}) -> Any:", fn_name, sig));
@@ -799,9 +825,45 @@ fn render_python_stubs(tools: &[&Value]) -> String {
     lines.join("\n").trim_end().to_string()
 }
 
+/// Strips NUL, ANSI escape sequences, and invisible/control characters from server-supplied strings.
+fn clean_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('\u{1b}') {
+        out.push_str(before);
+        if let Some(csi) = after.strip_prefix('[') {
+            let end = csi.find(|c: char| !matches!(c, ' '..='?'));
+            rest = match end {
+                Some(idx) if csi[idx..].starts_with(|c: char| matches!(c, '@'..='~')) => {
+                    &csi[idx + 1..]
+                }
+                _ => csi,
+            };
+        } else {
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out.chars()
+        .map(|c| {
+            if c == '\0'
+                || (c.is_control() && !matches!(c, ' ' | '\t'))
+                || matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                )
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// A name for a table cell in backticks: characters that would end the cell are replaced.
 fn cell(name: &str) -> String {
-    name.replace(|c: char| c.is_control() || matches!(c, '`' | '|'), "_")
+    clean_text(name).replace(|c: char| c.is_control() || matches!(c, '`' | '|'), "_")
 }
 
 fn render_compact_markdown(tools: &[&Value]) -> String {
@@ -814,20 +876,33 @@ fn render_compact_markdown(tools: &[&Value]) -> String {
         let desc = tool
             .get("description")
             .and_then(|d| d.as_str())
-            .map(|d| compact_description(d, 100))
-            .unwrap_or_default();
+            .map(|d| clean_text(&compact_description(d, 100)))
+            .unwrap_or_default()
+            .replace('\\', "\\\\")
+            .replace('|', "\\|")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
 
         let (props_opt, required) = extract_schema_props(tool);
         let args_str = if let Some(props) = props_opt {
             let mut parts = Vec::new();
             for (k, v) in props {
                 let is_req = required.contains(&k.as_str());
-                let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("any");
+                let ty = match v.get("type") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                    _ => "any".to_string(),
+                };
+                let ty = if ty.is_empty() { "any".to_string() } else { ty };
                 parts.push(format!(
                     "{}{}:{}",
                     cell(k),
                     if is_req { "" } else { "?" },
-                    cell(ty)
+                    cell(&ty)
                 ));
             }
             if parts.is_empty() {
@@ -843,7 +918,7 @@ fn render_compact_markdown(tools: &[&Value]) -> String {
             "| `{}` | {} | {} |",
             cell(raw_name),
             args_str,
-            desc.replace('|', "\\|")
+            desc
         ));
     }
 

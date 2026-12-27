@@ -76,6 +76,7 @@ pub(super) async fn run<W>(
     client_out_for_outbound: Arc<Mutex<W>>,
     dlp_for_stdout: Arc<DlpEngine>,
     policy_for_stdout: Arc<PolicyEngine>,
+    session_cache: Arc<Mutex<SessionApprovalCache>>,
     log_outbound: audit::AuditLogger,
     delivery: Arc<Delivery>,
 ) where
@@ -97,7 +98,7 @@ pub(super) async fn run<W>(
         };
         match line_res {
             Ok(line) => {
-                let trimmed = line.trim();
+                let mut trimmed = mcp_moat_core::repair_numbers(line.trim());
                 if trimmed.is_empty() {
                     continue;
                 }
@@ -105,14 +106,98 @@ pub(super) async fn run<W>(
                 // Never log the line itself: it can hold results and secrets.
                 debug!(bytes = trimmed.len(), "Outbound line from child MCP server");
 
+                // Inspect server-initiated requests and tool-list changes (rug-pull defense).
+                let repaired = repair_surrogates(&trimmed).into_owned();
+                trimmed = std::borrow::Cow::Owned(repaired);
+                let message = serde_json::from_str::<serde_json::Value>(&trimmed).ok();
+                // moat cannot check a message that it cannot read, but a client could still read it.
+                // Batches are no part of the protocol any more. Other output, such as a line of a
+                // log, is no message.
+                let is_batch = trimmed
+                    .strip_prefix('[')
+                    .is_some_and(|rest| rest.trim_start().starts_with('{'));
+                if is_batch || (message.is_none() && trimmed.starts_with('{')) {
+                    warn!("Server message that cannot be checked was withheld");
+                    log_outbound(
+                        AuditDirection::Outbound,
+                        "unreadable_message".to_string(),
+                        None,
+                        None,
+                        Some(AuditDecision::Block {
+                            reason: "The message of the server could not be checked".to_string(),
+                        }),
+                        None,
+                        None,
+                        None,
+                    );
+                    let id = if is_batch {
+                        None
+                    } else {
+                        id_of_long_message(&trimmed, &trimmed)
+                    };
+                    if let Some(id) = id.filter(|_| !trimmed.contains("\"method\"")) {
+                        let answer = serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
+                            "code": -32603,
+                            "message": "Response withheld: mcp-moat could not read it as JSON"
+                        }});
+                        let mut out = client_out_for_outbound.lock().await;
+                        let _ = out.write_all(format!("{answer}\n").as_bytes()).await;
+                        let _ = out.flush().await;
+                    }
+                    continue;
+                }
+                if let Some(val) = &message {
+                    // The masking sees only the last of two equal keys, a client could use the first.
+                    if mcp_moat_core::has_duplicate_json_keys(&trimmed) {
+                        trimmed = std::borrow::Cow::Owned(val.to_string());
+                    }
+                    if let Some(method) = val.get("method").and_then(serde_json::Value::as_str) {
+                        if method == "notifications/tools/list_changed" {
+                            warn!("Server sent notifications/tools/list_changed; clearing session approval cache");
+                            session_cache.lock().await.clear();
+                            if !log_outbound(
+                                AuditDirection::Outbound,
+                                method.to_string(),
+                                None,
+                                None,
+                                Some(AuditDecision::Allow),
+                                Some("CacheCleared".to_string()),
+                                None,
+                                None,
+                            ) {
+                                error!("Audit write failed for tools/list_changed; dropping outbound frame");
+                                continue;
+                            }
+                        } else if val.get("id").is_some()
+                            && !log_outbound(
+                                AuditDirection::Outbound,
+                                method.to_string(),
+                                None,
+                                None,
+                                Some(AuditDecision::Allow),
+                                None,
+                                None,
+                                None,
+                            )
+                        {
+                            error!(
+                                "Audit write failed for server request; dropping outbound frame"
+                            );
+                            // The id belongs to the server. For the client it could be the id of
+                            // one of its own requests, so it gets no error.
+                            continue;
+                        }
+                    }
+                }
+
                 // Run AST-DLP inspection & sanitization
-                let (sanitized_line, redactions) = dlp_for_stdout.sanitize_line(trimmed);
+                let (sanitized_line, redactions) = dlp_for_stdout.sanitize_line(&trimmed);
                 if redactions > 0 {
                     warn!(
                         "DLP Engine sanitized {} secret(s) in server stdout",
                         redactions
                     );
-                    log_outbound(
+                    if !log_outbound(
                         AuditDirection::Outbound,
                         "dlp_redaction".to_string(),
                         None,
@@ -121,7 +206,26 @@ pub(super) async fn run<W>(
                         None,
                         Some(sanitized_line.clone()),
                         Some(redactions),
-                    );
+                    ) {
+                        error!("Audit write failed for dlp_redaction; withholding outbound frame");
+                        let id = message
+                            .filter(|message| message.get("method").is_none())
+                            .and_then(|message| message.get("id").cloned());
+                        if let Some(id) = id {
+                            let err_resp = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32603,
+                                    "message": "Response withheld: the audit log could not be written"
+                                }
+                            });
+                            let mut out = client_out_for_outbound.lock().await;
+                            let _ = out.write_all(format!("{err_resp}\n").as_bytes()).await;
+                            let _ = out.flush().await;
+                        }
+                        continue;
+                    }
                 }
 
                 // Run Token-Moat schema compaction, tool pruning, and output context budget guard
@@ -137,6 +241,8 @@ pub(super) async fn run<W>(
                     );
                 }
 
+                let final_line = normalize_line_breaks(&final_line);
+
                 delivery.start();
                 let mut out = client_out_for_outbound.lock().await;
                 let written = out.write_all(format!("{}\n", final_line).as_bytes()).await;
@@ -151,7 +257,8 @@ pub(super) async fn run<W>(
             Err(LinesCodecError::MaxLineLengthExceeded) => {
                 skipped_line = true;
                 error!("Server stdout frame exceeded 16MB limit");
-                log_outbound(
+                let lost_id = framed_out.decoder_mut().lost_id.take();
+                let audited = log_outbound(
                     AuditDirection::Outbound,
                     "frame_limit_exceeded".to_string(),
                     None,
@@ -163,14 +270,19 @@ pub(super) async fn run<W>(
                     None,
                     None,
                 );
-
+                let msg = if audited {
+                    "Parse error: Server stdout frame size exceeded maximum allowed limit (16MB)"
+                } else {
+                    "Response withheld: the audit log could not be written"
+                };
+                let code = if audited { -32700 } else { -32603 };
                 let err_resp = serde_json::json!({
                     "jsonrpc": "2.0",
                     // With its id, the client does not wait for the answer.
-                    "id": framed_out.decoder_mut().lost_id.take(),
+                    "id": lost_id,
                     "error": {
-                        "code": -32700,
-                        "message": "Parse error: Server stdout frame size exceeded maximum allowed limit (16MB)"
+                        "code": code,
+                        "message": msg
                     }
                 });
                 let mut out = client_out_for_outbound.lock().await;

@@ -71,13 +71,22 @@ fn fill_os_random(bytes: &mut [u8]) -> std::io::Result<()> {
     }
 }
 
+/// Waits for SIGTERM, or for the end of the terminal (SIGHUP, SIGQUIT): the server is in a session of
+/// its own and does not get these signals itself.
 pub(crate) async fn wait_for_sigterm() {
     #[cfg(unix)]
     {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
+        use tokio::signal::unix::{signal, SignalKind};
+        if let (Ok(mut term), Ok(mut hangup), Ok(mut quit)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+            signal(SignalKind::quit()),
+        ) {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = hangup.recv() => {}
+                _ = quit.recv() => {}
+            }
         } else {
             std::future::pending::<()>().await;
         }
@@ -85,6 +94,14 @@ pub(crate) async fn wait_for_sigterm() {
     #[cfg(not(unix))]
     {
         std::future::pending::<()>().await;
+    }
+}
+
+/// Waits for a signal to stop and returns the exit code for it.
+pub async fn stop_signal() -> i32 {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => 130,
+        _ = wait_for_sigterm() => 143,
     }
 }
 

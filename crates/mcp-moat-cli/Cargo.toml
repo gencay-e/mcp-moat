@@ -18,9 +18,9 @@ name = "moat"
 path = "src/main.rs"
 
 [dependencies]
-mcp-moat-core = { path = "../mcp-moat-core", version = "0.7.0" }
-mcp-moat-proxy = { path = "../mcp-moat-proxy", version = "0.7.0" }
-mcp-moat-tty = { path = "../mcp-moat-tty", version = "0.7.0" }
+mcp-moat-core = { path = "../mcp-moat-core", version = "0.8.0" }
+mcp-moat-proxy = { path = "../mcp-moat-proxy", version = "0.8.0" }
+mcp-moat-tty = { path = "../mcp-moat-tty", version = "0.8.0" }
 clap.workspace = true
 clap_complete.workspace = true
 tokio.workspace = true
@@ -29,3 +29,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

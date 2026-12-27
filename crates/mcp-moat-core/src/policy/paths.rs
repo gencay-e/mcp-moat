@@ -6,25 +6,33 @@ use unicode_normalization::UnicodeNormalization;
 impl PolicyEngine {
     /// Hardened path validation: Lexical fast-fail, component-by-component symlink check, inode check
     pub fn validate_path_secure(&self, raw_path: &str) -> Result<PathBuf> {
+        if raw_path.trim().is_empty() {
+            return Err(MoatError::PolicyViolation(
+                "Path must not be empty".to_string(),
+            ));
+        }
         // Step 1: Lexical Fast-Fail Checks (Zero I/O, prevents Windows NTLM Coercion)
         validate_lexical_syntax(raw_path)?;
         // Home directory shorthand (`~/x`, `~user/x`): it would be checked as a relative name, but
         // servers such as server-filesystem expand it to the home directory.
-        if percent_decode_repeatedly(raw_path.trim()).starts_with('~') {
+        let decoded = percent_decode_repeatedly(raw_path.trim());
+        if decoded.starts_with('~') {
             return Err(MoatError::PolicyViolation(
                 "Paths starting with '~' are prohibited, use the full path".to_string(),
             ));
         }
-        // " /etc/x" and "%2fetc%2fx" would be checked as relative names inside the jail, while a
-        // server that trims or decodes its input opens the absolute path.
+        // " /etc/x", "%2fetc%2fx" and "/%5cserver/share" would look like relative or local paths
+        // while a server that trims or decodes its input opens an absolute or UNC/NT path.
         let separators = ['/', '\\'];
-        let decoded = percent_decode_repeatedly(raw_path.trim());
         if (!raw_path.starts_with(separators) && decoded.starts_with(separators))
             || (!has_drive_prefix(raw_path) && has_drive_prefix(&decoded))
         {
             return Err(MoatError::PolicyViolation(
                 "Absolute paths with leading spaces or percent-encoding are prohibited".to_string(),
             ));
+        }
+        if decoded != raw_path.trim() {
+            validate_lexical_syntax(&decoded)?;
         }
         validate_path_segments(raw_path)?;
 
@@ -183,7 +191,7 @@ impl PolicyEngine {
     }
 
     /// The part of `path` below the allowed folder that matches an entry of `blocked_files`.
-    fn blocked_name(&self, path: &Path) -> Option<String> {
+    pub(super) fn blocked_name(&self, path: &Path) -> Option<String> {
         if self.config.blocked_files.is_empty() {
             return None;
         }
@@ -191,7 +199,14 @@ impl PolicyEngine {
             .canonical_allowed_roots
             .iter()
             .chain(&self.config.allowed_paths)
-            .find_map(|root| path.strip_prefix(root).ok())
+            .find_map(|root| {
+                // Windows: a canonical root begins with `\\\\?\\`, a path as written does not.
+                let text = root.to_string_lossy();
+                let plain = Path::new(text.strip_prefix(r"\\?\").unwrap_or(&text));
+                path.strip_prefix(root)
+                    .or_else(|_| path.strip_prefix(plain))
+                    .ok()
+            })
             .unwrap_or(path);
         below_root.components().find_map(|part| {
             let Component::Normal(name) = part else {
@@ -200,7 +215,8 @@ impl PolicyEngine {
             let name = name.to_string_lossy();
             let plain = |name: &str| {
                 folded(&spelling(name))
-                    .trim_end_matches([' ', '.'])
+                    .trim_start_matches(|c: char| c.is_whitespace() || c.is_control())
+                    .trim_end_matches(|c: char| c.is_whitespace() || c == '.' || c.is_control())
                     .to_string()
             };
             let names = [plain(&name), plain(&percent_decode_repeatedly(&name))];
@@ -212,9 +228,87 @@ impl PolicyEngine {
         })
     }
 
+    /// Bounded check whether an existing directory contains any blocked file or folder.
+    /// Fails closed on read errors, symlinks, or exceeding the entry budget.
+    pub(super) fn directory_contains_blocked(&self, dir: &Path) -> Option<String> {
+        if self.config.blocked_files.is_empty() || !dir.is_dir() {
+            return None;
+        }
+        let mut left = 20_000usize;
+        let mut open = vec![dir.to_path_buf()];
+        while let Some(folder) = open.pop() {
+            let entries = match std::fs::read_dir(&folder) {
+                Ok(entries) => entries,
+                Err(_) => return Some("<unverified directory>".to_string()),
+            };
+            for entry in entries {
+                left = left.saturating_sub(1);
+                if left == 0 {
+                    return Some("<unverified directory>".to_string());
+                }
+                let Ok(entry) = entry else {
+                    return Some("<unverified directory>".to_string());
+                };
+                let entry_path = entry.path();
+                if let Some(name) = self.blocked_name(&entry_path) {
+                    return Some(name);
+                }
+                let Ok(kind) = entry.file_type() else {
+                    return Some("<unverified directory>".to_string());
+                };
+                if kind.is_symlink() {
+                    return Some("<symlink in directory>".to_string());
+                }
+                if kind.is_dir() {
+                    open.push(entry_path);
+                }
+            }
+        }
+        None
+    }
+
+    /// Bounded check whether an existing directory contains any protected file or folder
+    /// by its name (`.git`, `.env`, agent settings). `contains_protected_target` compares
+    /// `protected_files` and `audit_log` itself, which does not need the walk.
+    /// Fails closed on read errors, symlinks, or exceeding the entry budget.
+    fn directory_contains_protected(dir: &Path) -> bool {
+        if !dir.is_dir() {
+            return false;
+        }
+        let mut left = 20_000usize;
+        let mut open = vec![dir.to_path_buf()];
+        while let Some(folder) = open.pop() {
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                return true;
+            };
+            for entry in entries {
+                left = left.saturating_sub(1);
+                if left == 0 {
+                    return true;
+                }
+                let Ok(entry) = entry else {
+                    return true;
+                };
+                let entry_path = entry.path();
+                if is_protected_system_file(&entry_path) {
+                    return true;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    return true;
+                };
+                if kind.is_symlink() {
+                    return true;
+                }
+                if kind.is_dir() {
+                    open.push(entry_path);
+                }
+            }
+        }
+        false
+    }
+
     /// True if `path` is an allowed folder itself, or a folder above the audit log or an entry of
-    /// `protected_files` (which has the `--config` file). Renaming it would give the file a path
-    /// that is not protected.
+    /// `protected_files` (which has the `--config` file), or contains a protected entry.
     pub(super) fn contains_protected_target(&self, path: &Path) -> bool {
         self.is_allowed_root(path)
             || self
@@ -229,6 +323,7 @@ impl PolicyEngine {
                         .skip(1)
                         .any(|folder| same_file_or_path(folder, path))
                 })
+            || Self::directory_contains_protected(path)
     }
 
     fn is_allowed_root(&self, path: &Path) -> bool {
@@ -360,12 +455,16 @@ fn path_comparison_key(path: &Path) -> Vec<String> {
 /// macOS also takes `ſ` for `s`, `ß` for `ss` and the single character `ﬁ` for `fi`.
 pub(super) fn folded(name: &str) -> String {
     let name: String = name.nfkc().collect();
-    name.to_lowercase().replace('ß', "ss").nfc().collect()
+    name.to_lowercase()
+        .replace('ß', "ss")
+        .replace('ſ', "s")
+        .nfc()
+        .collect()
 }
 
 /// One spelling for names that a server can take for the same file: composed characters, and a
 /// normal space for every Unicode space. server-filesystem compares names like this.
-fn spelling(name: &str) -> String {
+pub(super) fn spelling(name: &str) -> String {
     name.nfc()
         .map(|c| match c {
             '\u{a0}'
@@ -426,10 +525,16 @@ pub(super) fn absolute_normalized_path(path: &Path) -> Option<PathBuf> {
     } else {
         std::env::current_dir().ok()?.join(path)
     };
-    let cleaned: PathBuf = absolute
-        .components()
-        .filter(|c| !matches!(c, Component::CurDir))
-        .collect();
+    let mut cleaned = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
     let mut cur: &Path = &cleaned;
     let mut tail = Vec::new();
     while !cur.as_os_str().is_empty() {
@@ -454,8 +559,9 @@ pub(super) fn absolute_normalized_path(path: &Path) -> Option<PathBuf> {
 /// True if a path segment looks like a DOS 8.3 short name: up to six characters, a tilde, digits,
 /// and an optional extension of up to three characters (`PROGRA~1`, `RUNNER~1`, `MOAT~1.TOM`).
 pub(super) fn has_dos_short_name_segment(path: &str) -> bool {
-    path.split(['/', '\\']).any(|segment| {
-        let Some(pos) = segment.find('~') else {
+    path.split(['/', '\\']).any(|raw_segment| {
+        let segment = raw_segment.trim_end_matches([' ', '.']);
+        let Some(pos) = segment.rfind('~') else {
             return false;
         };
         let (stem, rest) = (&segment[..pos], &segment[pos + 1..]);
@@ -580,7 +686,8 @@ pub fn validate_lexical_syntax(path_str: &str) -> Result<()> {
 
     // 4. Prevent DOS 8.3 short names (PROGRA~1, MOAT~1.TOM). Names that only contain a tilde,
     //    such as "com~example~app", are ordinary names.
-    if has_dos_short_name_segment(trimmed) {
+    let decoded = percent_decode_repeatedly(trimmed);
+    if has_dos_short_name_segment(trimmed) || has_dos_short_name_segment(&decoded) {
         return Err(MoatError::PolicyViolation(
             "DOS 8.3 short names containing '~' are prohibited".to_string(),
         ));
@@ -588,9 +695,7 @@ pub fn validate_lexical_syntax(path_str: &str) -> Result<()> {
 
     // 5. Prevent relative traversal components anywhere (start, middle, or end), also when
     //    they are percent-encoded (`%2e%2e/`, `..%2f`, `%252e%252e`).
-    if has_traversal_component(trimmed)
-        || has_traversal_component(&percent_decode_repeatedly(trimmed))
-    {
+    if has_traversal_component(trimmed) || has_traversal_component(&decoded) {
         return Err(MoatError::PolicyViolation(
             "Directory traversal sequence '..' is prohibited".to_string(),
         ));

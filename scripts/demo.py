@@ -1,15 +1,54 @@
 #!/usr/bin/env python3
 """Demo for the README: real moat in front of @modelcontextprotocol/server-filesystem.
 
-Nothing is mocked. Needs Node.js (npx).
+Nothing is mocked. Needs Node.js (npx) and a terminal: moat asks before the last
+call, and the script expects the answer "n".
 Usage: cargo build --release --bin moat && python scripts/demo.py
-Record: asciinema rec --idle-time-limit 1 -c "python scripts/demo.py" demo.cast
-        agg --font-size 19 --last-frame-duration 3 demo.cast moat-demo.gif
-The terminal is meant to be 80 columns wide. Commands are typed char by char
-with small random delays. Each verdict line is a short summary of moat's real
-response; the script asserts that the response contains the expected marker."""
-import json, os, queue, random, re, shutil, string, subprocess, tempfile, threading, time
+Record (Linux, macOS): python scripts/demo.py --record demo.cast
+        agg --font-size 18 --last-frame-duration 4 demo.cast moat-demo-prompt.gif
+Commands are typed char by char with small random delays. Each verdict line is a
+short summary of moat's real response; the script asserts that the response
+contains the expected marker. The prompt is written by moat itself."""
+import json, os, queue, random, re, shutil, string, subprocess, sys, tempfile, threading, time
 from pathlib import Path
+
+COLS, ROWS = 90, 23
+
+
+def record(path):
+    """Run this script in a terminal of its own, answer the prompt and write an asciicast v2 file."""
+    import fcntl, pty, struct, termios
+    pid, fd = pty.fork()
+    if pid == 0:
+        time.sleep(0.3)  # until the size is set
+        os.execv(sys.executable, [sys.executable, __file__])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+    start, events, seen, answered = time.time(), [], b"", False
+    while True:
+        try: data = os.read(fd, 65536)
+        except OSError: break  # Linux reports the end of the terminal as an error
+        if not data: break
+        events.append((time.time() - start, data))
+        seen += data
+        if not answered and b"Allow this operation?" in seen:
+            answered = True
+            threading.Timer(2.2, os.write, (fd, b"n")).start()
+            threading.Timer(2.8, os.write, (fd, b"\r")).start()
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    if code: raise SystemExit(f"demo failed: {seen.decode(errors='replace')}")
+    decoder = __import__("codecs").getincrementaldecoder("utf-8")()
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"version": 2, "width": COLS, "height": ROWS}) + "\n")
+        first, last, shift = events[0][0], events[0][0], 0.0
+        for at, data in events:
+            shift += max(0.0, at - last - 2.3)  # no long pause while the server starts
+            last = at
+            f.write(json.dumps([round(at - first - shift, 3), "o", decoder.decode(data)]) + "\n")
+
+
+if sys.argv[1:2] == ["--record"]:
+    record(sys.argv[2])
+    raise SystemExit
 
 ROOT = Path(__file__).resolve().parents[1]
 MOAT = os.environ.get("MOAT", str(ROOT / "target" / "release" / ("moat.exe" if os.name == "nt" else "moat")))
@@ -36,7 +75,7 @@ def typed(prefix, s):
     time.sleep(0.12)
     print(flush=True)
 
-cmd = [MOAT, "wrap", "--no-config", "--no-prompt", "--allow", str(P), "--audit-log", str(LOG), "--",
+cmd = [MOAT, "wrap", "--no-config", "--allow", str(P), "--audit-log", str(LOG), "--",
        "npx", "-y", "@modelcontextprotocol/server-filesystem@2.3.0", str(P)]
 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
 q = queue.Queue()
@@ -56,7 +95,7 @@ def text(m):
 
 # The initialize handshake runs while the first command is being typed.
 send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "demo", "version": "1"}}})
-typed(f"{CY}${R} ", "moat wrap --no-prompt --allow ./project --audit-log audit.jsonl \\")
+typed(f"{CY}${R} ", "moat wrap --allow ./project --audit-log audit.jsonl \\")
 typed("    ", "-- npx -y @modelcontextprotocol/server-filesystem ./project")
 recv(1); send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 pause(0.5)
@@ -77,8 +116,8 @@ t = call('read_file project/notes.md', "read_file", {"path": str(P / "notes.md")
 assert key not in t
 call('read_file ../.ssh/id_ed25519', "read_file", {"path": str(WORK / ".ssh" / "id_ed25519")},
      "\u2717 blocked", RED, "outside boundary", lambda t: "outside the allowed folder")
-call('write_file project/.env', "write_file", {"path": str(P / ".env"), "content": "X=1"},
-     "\u2717 denied ", RED, "--no-prompt is set", lambda t: "protected file, --no-prompt is set")
+call('write_file project/.env', "write_file", {"path": "project/.env", "content": "X=1"},
+     "\u2717 denied ", RED, "operator", lambda t: "you said no, the file was not written")
 assert not (P / ".env").exists()
 proc.stdin.close(); proc.wait(timeout=20)
 out()

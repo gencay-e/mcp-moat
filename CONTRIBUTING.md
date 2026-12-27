@@ -32,6 +32,22 @@ cargo install --locked cargo-mutants
 MOAT_PROPTEST_CASES=128 cargo mutants -p mcp-moat-core -f crates/mcp-moat-core/src/audit.rs
 ```
 
+Two PowerShell scripts drive the release binary against the built-in mock server (`cargo build --release --bin moat --example mock_server` first):
+
+* `scripts/redteam_simulation.ps1`: 33 attack cases (UNC and NT paths, shell injection, traversal, read-only mode, audit log).
+* `scripts/dry_run_simulation.ps1`: monitor mode and the `--strict` audit gate.
+
+They default to the Windows paths under `target\release`. On Linux and macOS pass `-MoatPath`/`-MockServerPath` (redteam) or `-MoatBin`/`-MockBin` (dry run).
+
+## Crates
+
+| Crate | Content |
+|---|---|
+| `mcp-moat-core` | policy engine, path checks, secret masking, audit chain |
+| `mcp-moat-proxy` | stdio proxy, mock server for tests |
+| `mcp-moat-tty` | terminal prompts, diffs, approval cache |
+| `mcp-moat` | the `moat` binary |
+
 ## Rules
 
 * Keep a change small and focused. Add a test that fails without it.

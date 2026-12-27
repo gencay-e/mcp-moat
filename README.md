@@ -16,7 +16,8 @@ A policy proxy for MCP servers, written in Rust. `moat` sits between an MCP clie
 <img alt="An MCP client such as Claude Desktop, Claude Code, Cursor or VS Code sends a tool call to moat. moat checks paths and commands, blocks unknown tools, masks secrets in the output and asks before risky calls. If the call is allowed, it goes on to the MCP server. moat asks on your terminal and writes a hash-chained audit log" src="https://raw.githubusercontent.com/gencay-e/mcp-moat/main/docs/images/moat-flow.svg" width="900">
 
 * **Keeps the agent in your folders.** A path outside `--allow` is blocked, also with `..`, symlinks, encoded characters or a git repository above the folder.
-* **Asks before risky calls.** Writes to `.env`, `.git`, `.mcp.json` and similar files, shell commands and unlisted tools that modify something need your yes. Without a terminal they are denied (`--no-prompt`).
+* **Blocks what it does not know.** A tool runs only if you list it, a preset enables it or it is a standard file tool such as `read_file`.
+* **Asks before risky calls.** Shell commands and writes to `.env`, `.git`, `.mcp.json` and similar files need your yes. With `--no-prompt` they are denied.
 * **Masks secrets.** API keys, tokens and passwords in known formats are replaced before the client sees the output.
 * **Writes an audit log.** Each entry is linked to the one before, and `moat audit verify` checks the chain. Set `MOAT_AUDIT_KEY` so that nobody can recompute it after a change.
 
@@ -80,6 +81,8 @@ Claude Desktop and Cursor (`mcpServers` in `claude_desktop_config.json` or `.cur
 }
 ```
 
+If `moat` is not on your `PATH`, give the full path. On Windows write paths in JSON as `C:/Projects/my-app` or with double backslashes.
+
 These clients start servers without a terminal that you can see, so always pass `--no-prompt`: calls that need your approval are then denied. Without it, a call can wait for an answer that nobody can give.
 
 The [quickstart](https://github.com/gencay-e/mcp-moat/blob/main/docs/quickstart.md) has all four clients, VS Code included, with a shared policy file.
@@ -97,8 +100,11 @@ require_approval_on_write = true
 # Files the agent may neither read nor change.
 blocked_files = [".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*"]
 
-# Tools that run without a question. Unlisted tools ask first or are blocked.
-always_allow_tools = ["list_directory", "read_file", "search_files"]
+# Tools of other servers. moat blocks a tool that it does not know.
+always_allow_tools = ["weather", "list_issues"]
+
+# Listed tools with a file-like name (list_*, get_*, search_*) that take no path.
+non_file_tools = ["list_issues"]
 ```
 
 `moat check --config moat.toml` validates the file. `moat explain` shows what moat would do with a call and why. Keep the file outside projects that you did not write yourself: a cloned project could bring its own rules.

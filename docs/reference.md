@@ -3,7 +3,7 @@
 How moat decides, every setting and every command. For the overview see the [README](../README.md), for client setups the [quickstart](quickstart.md), for the limits [SECURITY.md](../SECURITY.md).
 
 * [Configuration](#configuration-moattoml)
-* [Commands](#commands): `check`, `explain`, `codegen`, `completion`
+* [Commands](#commands): `wrap`, `init`, `check`, `explain`, `codegen`, `audit`, `completion`
 * [Policy checks](#policy-checks)
 * [Rules in detail](#rules-in-detail)
 * [Operator prompts](#operator-prompts)
@@ -104,7 +104,37 @@ hidden_tools = []
 # blocked_files = [".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "secrets"]
 ```
 
+More settings:
+
+| Setting | Meaning |
+|---|---|
+| `audit_log` | file for the audit log, see [Audit log](#audit-log) |
+| `audit_level` | `full` (default), `decisions_only` or `violations_only` |
+| `monitor_mode` | `true` logs decisions and enforces nothing |
+| `blocked_commands_regex` | regular expressions for blocked commands |
+| `custom_modifying_tools` | more tools that count as modifying |
+| `custom_always_allow_tools` | more tools that run without a question, in addition to `always_allow_tools` |
+| `[presets.<name>]` | settings that apply when the preset is chosen with `--preset <name>` |
+
 ## Commands
+
+### Run a server behind moat (`moat wrap`)
+
+`moat wrap [options] -- <server command>` starts the server and checks the traffic. `moat wrap --help` explains each option.
+
+| Option | Meaning |
+|---|---|
+| `--allow <folder>` | allowed folder, repeatable |
+| `--preset <name>` | `filesystem`, `git`, `fetch`, `sqlite`, `memory`, `postgres` or `playwright`, repeatable |
+| `--config <file>`, `--no-config` | use a policy file, or ignore a `moat.toml` in the current directory |
+| `--read-only` | block every modifying tool |
+| `--require-approval` | ask before every write, also inside the allowed folders |
+| `--no-prompt` | deny what needs approval instead of asking |
+| `--monitor` | log only, block nothing |
+| `--audit-log <file>`, `--audit-level <level>` | write the audit log |
+| `--compact-schemas`, `--max-output-bytes <N>`, `--hide-tool <name>` | see [Smaller schemas and outputs](#schema-and-output-reduction---compact-schemas---max-output-bytes---hide-tool) |
+
+`moat init` writes a `moat.toml` with the default settings to the current directory; `--force` overwrites an existing file. The `moat audit` commands are described under [Audit log](#audit-log).
 
 ### Validate a configuration (`moat check`)
 
@@ -162,7 +192,7 @@ moat completion bash > ~/.local/share/bash-completion/completions/moat
 ## Rules in detail
 
 * **Order of checks.** (1) hidden tool, (2) path jail for every path argument, (3) file tool without a path, (4) modifying tool in read-only mode, or with the placeholder of a masked secret in an argument, (5) tool that is not authorized and does not modify, (6) blocked command, (7) any other command argument, (8) modifying tool with a protected file, `require_approval_on_write` (also without a path) or no authorization. The first match wins; the full table is in [security-model.md](security-model.md). A path outside the jail is always a block, never a prompt.
-* **Authorization.** A tool is allowed without the operator only if it is listed in `always_allow_tools` or `custom_always_allow_tools`, is enabled by a preset, or has the exact name of a tool of `@modelcontextprotocol/server-filesystem` (`read_file`, `read_text_file`, `read_media_file`, `read_multiple_files`, `write_file`, `edit_file`, `append_file`, `copy_file`, `create_directory`, `list_directory`, `list_directory_with_sizes`, `directory_tree`, `move_file`, `search_files`, `get_file_info`, `list_allowed_directories`). A name that only looks like a file tool (`read_*`, `write_*`, `get_*`) or a look-alike (`rm`, `cat`, `shred`, `delete_file`) never authorizes a tool. An unlisted tool that modifies needs operator approval (denied with `--no-prompt`), any other unlisted tool is blocked. List the tool in `always_allow_tools` or `custom_always_allow_tools` to allow it.
+* **Authorization.** A tool is allowed without the operator only if it is listed in `always_allow_tools` or `custom_always_allow_tools`, is enabled by a preset, or has the exact name of a tool of `@modelcontextprotocol/server-filesystem` (`read_file`, `read_text_file`, `read_media_file`, `read_multiple_files`, `write_file`, `edit_file`, `append_file`, `copy_file`, `create_directory`, `list_directory`, `list_directory_with_sizes`, `directory_tree`, `move_file`, `search_files`, `get_file_info`, `list_allowed_directories`). A name that only looks like a file tool (`read_*`, `write_*`, `get_*`) or a look-alike (`rm`, `cat`, `shred`, `delete_file`) never authorizes a tool. An unlisted tool that moat recognizes as modifying by its name, such as `update_record`, needs operator approval (denied with `--no-prompt`). Any other unlisted tool is blocked, also `deploy` or `merge_pull_request`. List the tool in `always_allow_tools` or `custom_always_allow_tools` to allow it.
 * **Classification is not authorization.** `custom_modifying_tools` marks a tool as modifying: `--read-only` blocks it and it counts as a write. It does not allow the tool. Add the tool to `always_allow_tools` as well if it should run without a prompt.
 * **Commands.** A call with a command argument is never allowed automatically. It is blocked (blocked command) or needs operator approval. A tool that is not authorized and does not modify is blocked before its command is looked at.
 * **Tools without a path.** Tools with a file-like name that take no path (`get-sum`) need `non_file_tools = ["get-sum"]`, otherwise mcp-moat blocks them because it finds no path to check. This includes calls without arguments. `list_allowed_directories` is exempt. `non_file_tools` does not allow a tool; paths that are present are still checked. Also list your own writing tools that take no path, such as `deploy`: with `require_approval_on_write`, "always" then covers one call only. The presets list their own pathless tools (see below).
@@ -177,7 +207,7 @@ For actions that need approval, `moat` asks on the terminal device directly (`/d
 
 ## Secret masking
 
-Output from the server (`stdout` and `stderr`) is scanned and known secret formats are replaced with `[MCP-MOAT-REDACTED-SECRET]`. Covered formats include OpenAI keys (including `sk-proj-`, `sk-svcacct-` and `sk-admin-`), Anthropic, DeepSeek, Mistral (with `mistral` context), Perplexity, Voyage AI, Cohere, Google AI Studio keys, GitHub tokens, Google OAuth tokens (`ya29.`), GitLab tokens, Slack tokens and webhook addresses, Stripe keys and webhook secrets (`whsec_`), npm, PyPI and TestPyPI tokens (also `_authToken=` in `.npmrc`), Hugging Face tokens, AWS access keys and temporary session keys (`ASIA...`), AWS secret access keys next to `aws` or `secret`, bearer tokens, `Authorization: Basic` values, Azure storage keys (`AccountKey=`), passwords in connection strings (`scheme://user:password@host`), assignments such as `password=` or `SMTP_PASS=`, and PEM private keys, also if only their beginning or end was read. Unicode-escaped variants (`\u0073\u006b-...`) are decoded before matching.
+Output from the server (`stdout` and `stderr`) is scanned and known secret formats are replaced with `[MCP-MOAT-REDACTED-SECRET]`. Covered formats include OpenAI keys (including `sk-proj-`, `sk-svcacct-` and `sk-admin-`), Anthropic, DeepSeek, Mistral (with `mistral` context), Perplexity, Voyage AI, Cohere, Google AI Studio keys and OAuth tokens (`ya29.`), GitHub tokens, GitLab tokens, Slack tokens and webhook addresses, Stripe keys and webhook secrets (`whsec_`), npm, PyPI and TestPyPI tokens (also `_authToken=` in `.npmrc`), Hugging Face tokens, AWS access keys and temporary session keys (`ASIA...`), AWS secret access keys next to `aws` or `secret`, bearer tokens, `Authorization: Basic` values, Azure storage keys (`AccountKey=`), passwords in connection strings (`scheme://user:password@host`), assignments such as `password=` or `SMTP_PASS=`, and PEM private keys, also if only their beginning or end was read. Unicode-escaped variants (`\u0073\u006b-...`) are decoded before matching.
 
 `dlp_base64_heuristic = true` in `moat.toml` also masks long Base64 and Base64url runs with upper case, lower case and digits. It is off by default because it also masks image and audio data, file paths, lockfile hashes, long identifiers and public keys, which breaks those responses.
 

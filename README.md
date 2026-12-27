@@ -1,4 +1,6 @@
-<img alt="mcp-moat logo: a castle tower inside a moat with a bridge" src="https://raw.githubusercontent.com/gencay-e/mcp-moat/main/docs/images/moat-logo.svg" width="120">
+<div align="center">
+
+<img alt="mcp-moat logo: a castle tower inside a moat with a bridge" src="https://raw.githubusercontent.com/gencay-e/mcp-moat/main/docs/images/moat-logo.svg" width="140">
 
 # mcp-moat (`moat`)
 
@@ -6,6 +8,8 @@
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/gencay-e/mcp-moat/blob/main/LICENSE)
 [![CI](https://github.com/gencay-e/mcp-moat/actions/workflows/ci.yml/badge.svg)](https://github.com/gencay-e/mcp-moat/actions/workflows/ci.yml)
 [![gencay-e/mcp-moat MCP server](https://glama.ai/mcp/servers/gencay-e/mcp-moat/badges/score.svg)](https://glama.ai/mcp/servers/gencay-e/mcp-moat)
+
+</div>
 
 A policy proxy for MCP servers, written in Rust. `moat` sits between an MCP client (for example Claude Desktop, Claude Code, Cursor) and an MCP server that talks JSON-RPC over stdio. It checks tool calls against a policy, masks secrets in server output, can ask the operator before sensitive actions, and can reduce the size of tool schemas and outputs.
 

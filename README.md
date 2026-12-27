@@ -1,3 +1,5 @@
+<img alt="mcp-moat logo: a castle tower inside a moat with a bridge" src="https://raw.githubusercontent.com/gencay-e/mcp-moat/main/docs/images/moat-logo.svg" width="120">
+
 # mcp-moat (`moat`)
 
 [![Crates.io](https://img.shields.io/crates/v/mcp-moat.svg)](https://crates.io/crates/mcp-moat)

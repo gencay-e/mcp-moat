@@ -6,7 +6,8 @@ call, and the script expects the answer "n".
 Usage: cargo build --release --bin moat && python scripts/demo.py
 Record (Linux, macOS): python scripts/demo.py --record demo.cast
         agg --font-size 18 --last-frame-duration 4 demo.cast moat-demo-prompt.gif
-Commands are typed char by char with small random delays. Each verdict line is a
+        python scripts/demo.py --frame moat-demo-prompt.gif moat-demo-prompt.gif  (needs Pillow)
+Commands are typed like by a person, the calls of the agent appear at once. Each verdict line is a
 short summary of moat's real response; the script asserts that the response
 contains the expected marker. The prompt is written by moat itself."""
 import json, os, queue, random, re, shutil, string, subprocess, sys, tempfile, threading, time
@@ -32,8 +33,8 @@ def record(path):
         seen += data
         if not answered and b"Allow this operation?" in seen:
             answered = True
-            threading.Timer(2.2, os.write, (fd, b"n")).start()
-            threading.Timer(2.8, os.write, (fd, b"\r")).start()
+            threading.Timer(3.0, os.write, (fd, b"n")).start()
+            threading.Timer(3.5, os.write, (fd, b"\r")).start()
     code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
     if code: raise SystemExit(f"demo failed: {seen.decode(errors='replace')}")
     decoder = __import__("codecs").getincrementaldecoder("utf-8")()
@@ -41,11 +42,38 @@ def record(path):
         f.write(json.dumps({"version": 2, "width": COLS, "height": ROWS}) + "\n")
         first, last, shift = events[0][0], events[0][0], 0.0
         for at, data in events:
-            shift += max(0.0, at - last - 2.3)  # no long pause while the server starts
+            shift += max(0.0, at - last - 3.1)  # no long pause while the server starts
             last = at
             f.write(json.dumps([round(at - first - shift, 3), "o", decoder.decode(data)]) + "\n")
 
 
+def frame(source, target):
+    """Draw a terminal window around the recording."""
+    from PIL import Image, ImageDraw
+    gif, bar, frames, times = Image.open(source), 38, [], []
+    width, height = gif.width + 24, gif.height + bar + 14
+    window = Image.new("RGB", (width, height), "#0d1117")
+    draw = ImageDraw.Draw(window)
+    draw.rounded_rectangle((0, 0, width - 1, height - 1), 12, fill="#0d1117", outline="#3d444d")
+    draw.rounded_rectangle((1, 1, width - 2, bar + 10), 11, fill="#151b23")
+    draw.rectangle((1, bar, width - 2, bar + 11), fill="#0d1117")
+    draw.line((1, bar, width - 2, bar), fill="#3d444d")
+    for x, color in ((22, "#ff5f57"), (44, "#febc2e"), (66, "#28c840")):
+        draw.ellipse((x - 6, bar // 2 - 6, x + 6, bar // 2 + 6), fill=color)
+    for n in range(gif.n_frames):
+        gif.seek(n)
+        picture = window.copy()
+        picture.paste(gif.convert("RGB"), (12, bar + 4))
+        frames.append(picture)
+        times.append(gif.info["duration"])
+    colors = frames[-1].quantize(64, dither=Image.Dither.NONE)
+    frames = [f.quantize(palette=colors, dither=Image.Dither.NONE) for f in frames]
+    frames[0].save(target, save_all=True, append_images=frames[1:], duration=times, loop=0, optimize=False, disposal=1)
+
+
+if sys.argv[1:2] == ["--frame"]:
+    frame(sys.argv[2], sys.argv[3])
+    raise SystemExit
 if sys.argv[1:2] == ["--record"]:
     record(sys.argv[2])
     raise SystemExit
@@ -67,12 +95,15 @@ rng = random.Random(3)
 def out(s=""): print(s, flush=True)
 def pause(t): time.sleep(t)
 def typed(prefix, s):
-    """Print prefix instantly, then type s at ~25-40 ms per character."""
+    """Type s like a person: uneven, quick inside a word, with a short stop before the next one."""
     print(prefix, end="", flush=True)
-    for ch in s:
+    for i, ch in enumerate(s):
+        wait = min(rng.lognormvariate(-2.75, 0.38), 0.2)  # about 65 ms
+        if i and s[i - 1] == " ": wait += rng.uniform(0.04, 0.2)
+        if ch in "-./@_\\": wait += rng.uniform(0.01, 0.06)
+        time.sleep(wait)
         print(ch, end="", flush=True)
-        time.sleep(rng.uniform(0.022, 0.042) + (0.05 if ch == " " and rng.random() < 0.1 else 0))
-    time.sleep(0.12)
+    time.sleep(0.35)
     print(flush=True)
 
 cmd = [MOAT, "wrap", "--no-config", "--allow", str(P), "--audit-log", str(LOG), "--",
@@ -102,13 +133,14 @@ pause(0.5)
 n = [10]
 def call(shown, name, args, label, color, marker, summary):
     out()
-    typed(f"{B}>{R} ", shown)
+    out(f"{B}>{R} {shown}")  # the agent sends the whole call at once
+    pause(0.55)
     n[0] += 1
     send({"jsonrpc": "2.0", "id": n[0], "method": "tools/call", "params": {"name": name, "arguments": args}})
     m = recv(n[0]); t = text(m)
     assert marker.lower() in t.lower(), f"expected {marker!r} in moat's response: {t!r}"
     out(f"  {color}{label}{R}  {summary(t)}")
-    pause(rng.uniform(0.6, 0.9))
+    pause(rng.uniform(1.1, 1.4))
     return t
 
 t = call('read_file project/notes.md', "read_file", {"path": str(P / "notes.md")},

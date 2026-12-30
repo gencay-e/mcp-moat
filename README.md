@@ -13,7 +13,9 @@
 
 A policy proxy for MCP servers, written in Rust. `moat` sits between an MCP client (Claude Desktop, Claude Code, Cursor, VS Code) and an MCP server that talks over stdio. It checks every tool call against your rules before the server sees it.
 
-<img alt="An MCP client such as Claude Desktop, Claude Code, Cursor or VS Code sends a tool call to moat. moat checks paths and commands, blocks unknown tools, masks secrets in the output and asks before risky calls. If the call is allowed, it goes on to the MCP server. moat asks on your terminal and writes a hash-chained audit log" src="https://raw.githubusercontent.com/gencay-e/mcp-moat/main/docs/images/moat-flow.svg" width="900">
+<img alt="Terminal recording: moat runs in front of the filesystem server. It masks a key in project/notes.md, blocks a read of ../.ssh/id_ed25519, shows a prompt with a diff before a write to project/.env, which is answered with no, and moat audit verify reports the chain as intact" src="https://raw.githubusercontent.com/gencay-e/mcp-moat/main/docs/images/moat-demo-prompt.gif" width="900">
+
+moat 0.8.0 in front of `@modelcontextprotocol/server-filesystem`. The prompt is moat's own output. The lines with a check mark or a cross are summaries by [scripts/demo.py](https://github.com/gencay-e/mcp-moat/blob/main/scripts/demo.py), which compares them with the real responses.
 
 * **Keeps the agent in your folders.** A path outside `--allow` is blocked, also with `..`, symlinks, encoded characters or a git repository above the folder.
 * **Blocks what it does not know.** A tool runs only if you list it, a preset enables it or it is a standard file tool such as `read_file`.
@@ -23,23 +25,38 @@ A policy proxy for MCP servers, written in Rust. `moat` sits between an MCP clie
 
 `moat` is a filter and does not sandbox the server process. It only sees calls to the server it wraps: the built-in file and shell tools of a client do not pass through it. Read [SECURITY.md](https://github.com/gencay-e/mcp-moat/blob/main/SECURITY.md) for the limits.
 
-## See it run
+## How it works
 
-<img alt="Terminal recording: moat runs in front of the filesystem server. It masks a key in project/notes.md, blocks a read of ../.ssh/id_ed25519, shows a prompt with a diff before a write to project/.env, which is answered with no, and moat audit verify reports the chain as intact" src="https://raw.githubusercontent.com/gencay-e/mcp-moat/main/docs/images/moat-demo-prompt.gif" width="900">
-
-moat 0.8.0 in front of `@modelcontextprotocol/server-filesystem`. The prompt is moat's own output. The lines with a check mark or a cross are summaries by [scripts/demo.py](https://github.com/gencay-e/mcp-moat/blob/main/scripts/demo.py), which compares them with the real responses.
+<img alt="An MCP client such as Claude Desktop, Claude Code, Cursor or VS Code sends a tool call to moat. moat checks paths and commands, blocks unknown tools, masks secrets in the output and asks before risky calls. If the call is allowed, it goes on to the MCP server. moat asks on your terminal and writes a hash-chained audit log" src="https://raw.githubusercontent.com/gencay-e/mcp-moat/main/docs/images/moat-flow.svg" width="900">
 
 ## Try it
 
-Needs Rust 1.88 or newer; for binaries see [Install](#install). This check needs no server and no client:
+Download the binary for Linux x86_64. On a Mac, use `moat-macos-aarch64.tar.gz` (Apple silicon) or `moat-macos-x86_64.tar.gz` (Intel) in both lines:
+
+```bash
+curl -fLO https://github.com/gencay-e/mcp-moat/releases/latest/download/moat-linux-x86_64.tar.gz
+tar -xzf moat-linux-x86_64.tar.gz ./moat
+```
+
+Windows (PowerShell):
+
+```powershell
+curl.exe -fLO https://github.com/gencay-e/mcp-moat/releases/latest/download/moat-windows-x86_64.zip
+Expand-Archive moat-windows-x86_64.zip moat
+```
+
+With Rust 1.88 or newer, `cargo install --locked mcp-moat` works too. To check the hash of a download, see [Install](#install).
+
+Put `moat` (`moat.exe`) on your `PATH`. This check needs no server and no client:
 
 ```text
-$ cargo install --locked mcp-moat
 $ moat explain --tool read_file --args '{"path": "../.ssh/id_ed25519"}'
 Decision: BLOCK
 Rule:     path_jail
 Reason:   Policy violation: Directory traversal sequence '..' is prohibited
 ```
+
+In Windows PowerShell 5.1, write `\"` for every `"` inside the JSON.
 
 Then put `moat wrap` in front of a server. Everything after `--` is the server command:
 

@@ -100,6 +100,16 @@ impl PolicyEngine {
             }
         }
 
+        // `--preset` ignores the case, so it could take either of the two.
+        let mut names: Vec<String> = config.presets.keys().map(|n| n.to_lowercase()).collect();
+        names.sort();
+        if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(MoatError::PolicyViolation(format!(
+                "Two presets have the name '{}': upper and lower case make no difference",
+                pair[0]
+            )));
+        }
+
         // Entries that never match would leave a gap without a message.
         for name in &config.protected_files {
             if name.to_string_lossy().contains('*') && !name.exists() {
@@ -145,8 +155,17 @@ impl PolicyEngine {
         &self.config
     }
 
+    pub fn is_git_tool(tool_name: &str) -> bool {
+        is_git_tool(tool_name)
+    }
+
     pub fn is_modifying_tool(&self, tool_name: &str) -> bool {
         is_modifying_tool(tool_name, &self.config.custom_modifying_tools)
+            // Only for tools that are allowed: an unknown one stays blocked instead of asking. Git
+            // tools have modes.
+            || (self.is_listed_allowed(tool_name)
+                && !is_git_tool(tool_name)
+                && writes_by_name(tool_name))
     }
 
     pub fn is_tool_hidden(&self, tool_name: &str) -> bool {
@@ -199,13 +218,9 @@ impl PolicyEngine {
     pub fn extract_all_path_arguments(&self, call: &ToolCallParams) -> Vec<String> {
         let mut paths = self.extract_paths(call);
         if let Some(decoded) = with_decoded_json(call) {
-            for path in self.extract_paths(&decoded) {
-                if !paths.contains(&path) {
-                    paths.push(path);
-                }
-            }
+            paths.extend(self.extract_paths(&decoded));
         }
-        paths
+        without_duplicates(paths)
     }
 
     fn extract_paths(&self, call: &ToolCallParams) -> Vec<String> {
@@ -217,16 +232,22 @@ impl PolicyEngine {
         }
         let mut paths =
             extract_all_path_arguments_ignoring(call, &self.config.custom_path_keys, &ignore);
+        if !self.config.blocked_files.is_empty() {
+            if let Some(args) = &call.arguments {
+                self.extract_blocked_url_db_paths(args, &ignore, &mut paths);
+            }
+        }
 
         // moat knows the argument names of the standard and preset tools. Any other tool may take
         // a path under a name moat does not know (`document`, `image`), so there a value that
-        // clearly is a path is checked too. Other servers have tools with these four names as well.
+        // clearly is a path is checked too, also in `non_file_tools`: these need no path, but one that
+        // is there counts. Other servers have tools with these four names as well.
         let is_git = is_git_tool(&call.name);
         let common_name = ["fetch", "grep", "http_get", "query"].contains(&call.name.as_str());
         if is_git
             || (!is_standard_file_tool(&call.name)
-                && !self.is_non_file_tool(&call.name)
-                && (!PolicyConfig::is_builtin_preset_tool(&call.name) || common_name))
+                && (!PolicyConfig::is_builtin_preset_tool(&call.name)
+                    || (common_name && !self.is_non_file_tool(&call.name))))
         {
             if let Some(args) = &call.arguments {
                 ignore.extend(self.config.custom_command_keys.iter().cloned());
@@ -258,20 +279,50 @@ impl PolicyEngine {
         ) {
             paths.retain(|p| p != ":memory:");
         }
-        let mut unique = Vec::with_capacity(paths.len());
-        for p in paths {
-            if !unique.contains(&p) {
-                unique.push(p);
+        without_duplicates(paths)
+    }
+
+    fn extract_blocked_url_db_paths(
+        &self,
+        val: &serde_json::Value,
+        ignore: &[String],
+        paths: &mut Vec<String>,
+    ) {
+        match val {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    let k_norm = norm_key(k);
+                    if !ignore.iter().any(|ik| norm_key(ik) == k_norm) && is_url_key(&k_norm) {
+                        let items: Vec<&str> = match v {
+                            serde_json::Value::String(s) => vec![s.as_str()],
+                            serde_json::Value::Array(arr) => {
+                                arr.iter().filter_map(serde_json::Value::as_str).collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        for s in items {
+                            for cand in extract_triple_slash_db_paths(s) {
+                                if self.blocked_name(Path::new(&cand)).is_some() {
+                                    paths.push(cand);
+                                }
+                            }
+                        }
+                    }
+                    if v.is_object() || v.is_array() {
+                        self.extract_blocked_url_db_paths(v, ignore, paths);
+                    }
+                }
             }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    self.extract_blocked_url_db_paths(item, ignore, paths);
+                }
+            }
+            _ => {}
         }
-        unique
     }
 
     fn extract_git_ref_paths(&self, call: &ToolCallParams, paths: &mut Vec<String>) {
-        const GIT_REF_KEYS: [&str; 12] = [
-            "target", "source", "from", "to", "revision", "commit", "object", "ref", "rev", "ref1",
-            "ref2", "treeish",
-        ];
         let Some(args) = call.arguments.as_ref().and_then(|args| args.as_object()) else {
             return;
         };
@@ -280,37 +331,97 @@ impl PolicyEngine {
             .find(|(k, _)| BASE_DIR_KEYS.contains(&norm_key(k).as_str()))
             .or_else(|| args.iter().find(|(k, _)| norm_key(k) == "path"))
             .and_then(|(_, v)| v.as_str())
+            .filter(|s| !is_http_url(s) && !is_remote_url(s))
             .map(str::to_string);
-        for (key, value) in args {
-            if !GIT_REF_KEYS.contains(&norm_key(key).as_str()) {
-                continue;
+        self.visit_git_ref_paths(call.arguments.as_ref().unwrap(), &base, 0, paths);
+    }
+
+    fn visit_git_ref_paths(
+        &self,
+        val: &serde_json::Value,
+        base: &Option<String>,
+        depth: usize,
+        paths: &mut Vec<String>,
+    ) {
+        const GIT_REF_KEYS: [&str; 15] = [
+            "target",
+            "source",
+            "from",
+            "to",
+            "revision",
+            "commit",
+            "object",
+            "ref",
+            "rev",
+            "ref1",
+            "ref2",
+            "treeish",
+            "basebranch",
+            "startpoint",
+            "branchname",
+        ];
+        if depth > 128 {
+            return;
+        }
+        match val {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    if GIT_REF_KEYS.contains(&norm_key(key).as_str()) {
+                        let values: Vec<&str> = match value {
+                            serde_json::Value::String(s) => vec![s.as_str()],
+                            serde_json::Value::Array(arr) => {
+                                arr.iter().filter_map(serde_json::Value::as_str).collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        for raw in values {
+                            let text = raw.trim();
+                            // `HEAD:.env` names a file in a commit; `:(attr:text).env` and
+                            // `HEAD::(attr:text).env` use pathspec magic. A plain `x.pem` can be a
+                            // branch, so it counts only if there is such a file.
+                            let in_commit = text
+                                .split_once(":(")
+                                .filter(|(prefix, _)| prefix.is_empty() || prefix.ends_with(':'))
+                                .and_then(|(_, after_magic)| {
+                                    after_magic.find(')').map(|end| {
+                                        after_magic[end + 1..].trim_start_matches(['!', '^', '/'])
+                                    })
+                                })
+                                .or_else(|| {
+                                    text.rsplit_once(':').map(|(_, file)| {
+                                        file.split_once(')')
+                                            .filter(|_| file.starts_with('('))
+                                            .map_or(file, |(_, file)| file)
+                                            .trim_start_matches(['!', '^', '/'])
+                                    })
+                                });
+                            let candidate = resolve_against_base(base, in_commit.unwrap_or(text));
+                            let is_blocked = self
+                                .blocked_name(Path::new(in_commit.unwrap_or(text)))
+                                .is_some_and(|name| {
+                                    in_commit.is_some()
+                                        // No branch has a part that begins with a dot.
+                                        || name.starts_with('.')
+                                        || Path::new(&candidate).symlink_metadata().is_ok()
+                                });
+                            if text.starts_with("./") || text.starts_with(".\\") || is_blocked {
+                                paths.push(candidate);
+                            }
+                        }
+                    }
+                    if value.is_object() || value.is_array() {
+                        self.visit_git_ref_paths(value, base, depth + 1, paths);
+                    }
+                }
             }
-            let Some(text) = value.as_str().map(str::trim) else {
-                continue;
-            };
-            // `HEAD:.env` names a file in a commit. A plain `x.pem` can be a branch, so it counts
-            // only if there is such a file.
-            let in_commit = text.rsplit_once(':').map(|(_, file)| {
-                // `:(top).env`, `:!.env`
-                file.split_once(')')
-                    .filter(|_| file.starts_with('('))
-                    .map_or(file, |(_, file)| file)
-                    .trim_start_matches(['!', '^', '/'])
-            });
-            let candidate = resolve_against_base(&base, in_commit.unwrap_or(text));
-            let is_blocked = self
-                .blocked_name(Path::new(in_commit.unwrap_or(text)))
-                .is_some_and(|name| {
-                    in_commit.is_some()
-                        // No branch has a part that begins with a dot.
-                        || name.starts_with('.')
-                        || Path::new(&candidate).symlink_metadata().is_ok()
-                });
-            if (text.starts_with("./") || text.starts_with(".\\") || is_blocked)
-                && !paths.contains(&candidate)
-            {
-                paths.push(candidate);
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if item.is_object() || item.is_array() {
+                        self.visit_git_ref_paths(item, base, depth + 1, paths);
+                    }
+                }
             }
+            _ => {}
         }
     }
 
@@ -440,9 +551,14 @@ impl PolicyEngine {
             &self.config.custom_path_keys,
             &ignore,
         ));
+        if !self.config.blocked_files.is_empty() {
+            if let Some(args) = &prompt.arguments {
+                self.extract_blocked_url_db_paths(args, &ignore, &mut paths);
+            }
+        }
         if let Some(args) = &prompt.arguments {
             let evident_ignore = if is_git { Vec::new() } else { ignore.clone() };
-            extract_evident_paths(args, &mut paths, &evident_ignore, false);
+            extract_evident_paths_all_keys(args, &mut paths, &evident_ignore, false);
         }
         if let Some(decoded) = decoded {
             for p in extract_all_path_arguments_ignoring(
@@ -450,17 +566,27 @@ impl PolicyEngine {
                 &self.config.custom_path_keys,
                 &ignore,
             ) {
-                if !paths.contains(&p) {
-                    paths.push(p);
+                paths.push(p);
+            }
+            if !self.config.blocked_files.is_empty() {
+                if let Some(args) = &decoded.arguments {
+                    self.extract_blocked_url_db_paths(args, &ignore, &mut paths);
                 }
             }
             if let Some(args) = &decoded.arguments {
                 let evident_ignore = if is_git { Vec::new() } else { ignore };
-                extract_evident_paths(args, &mut paths, &evident_ignore, false);
+                extract_evident_paths_all_keys(args, &mut paths, &evident_ignore, false);
+            }
+            if is_git {
+                self.extract_git_ref_paths(&decoded, &mut paths);
             }
         }
         if is_git {
             self.extract_git_ref_paths(prompt, &mut paths);
+        }
+        let paths = without_duplicates(paths);
+        if paths.len() > MAX_PATHS_PER_CALL {
+            return Decision::Block(too_many_paths(paths.len()));
         }
         let mut resolved = Vec::new();
         for raw in &paths {
@@ -623,6 +749,12 @@ impl PolicyEngine {
         // block immediately. This prevents multi-path short-circuit bypasses (valid source +
         // out-of-jail destination) and prompts for calls that must never reach the operator.
         let extracted_paths = self.extract_all_path_arguments(call);
+        if extracted_paths.len() > MAX_PATHS_PER_CALL {
+            finish!(
+                "path_jail",
+                Decision::Block(too_many_paths(extracted_paths.len()))
+            );
+        }
         let mut resolved_paths = Vec::new();
         for path_str in &extracted_paths {
             match self.validate_path_secure(path_str) {
@@ -887,6 +1019,19 @@ impl PolicyEngine {
     }
 }
 
+/// Each path is looked up on the disk, and moat handles no other call in the meantime.
+const MAX_PATHS_PER_CALL: usize = 1_000;
+
+fn too_many_paths(count: usize) -> String {
+    format!("The call names {count} paths, more than the {MAX_PATHS_PER_CALL} that moat checks in one call. Split it")
+}
+
+fn without_duplicates(mut paths: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|path| seen.insert(path.clone()));
+    paths
+}
+
 /// The call as a server sees it that decodes JSON text in its arguments.
 fn with_decoded_json(call: &ToolCallParams) -> Option<ToolCallParams> {
     let arguments = decode_json_strings(call.arguments.as_ref()).ok()??;
@@ -906,7 +1051,8 @@ fn summarize_call(call: &ToolCallParams) -> String {
             let shown = std::mem::take(&mut paths);
             extract_paths_with_ignored_keys(&decoded, &mut paths, &[], &[], as_written);
             // Files in JSON text first: they are the harder ones to see in the call below.
-            paths.retain(|path| !shown.contains(path));
+            let known: std::collections::HashSet<&String> = shown.iter().collect();
+            paths.retain(|path| !known.contains(path));
             paths.extend(shown);
         }
         paths.retain(|path| !path.is_empty());

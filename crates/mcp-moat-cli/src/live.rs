@@ -16,6 +16,10 @@ pub const MODERN_VERSION: &str = "2026-07-28";
 pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_PAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TOTAL_TOOLS: usize = 4096;
+const MAX_CURSOR_BYTES: usize = 4096;
+const MAX_ERROR_CHARS: usize = 512;
 
 const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -64,6 +68,16 @@ fn safe(text: &str) -> String {
     display_safe(text, false)
 }
 
+fn safe_short(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        safe(&format!("{head}..."))
+    } else {
+        safe(&head)
+    }
+}
+
 /// Reads a single UTF-8-lossy line bounded by `MAX_LINE_BYTES` (never OOMs on unbounded stdout).
 async fn read_bounded_line(
     reader: &mut (impl AsyncBufRead + Unpin),
@@ -105,21 +119,31 @@ async fn read_bounded_line(
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-/// Reads lines until a response (not a request) with one of `ids` arrives; `None` at EOF.
-pub async fn read_response(
+async fn read_response_sized(
     reader: &mut (impl AsyncBufRead + Unpin),
     ids: &[i64],
-) -> std::io::Result<Option<Value>> {
+) -> std::io::Result<Option<(Value, usize)>> {
     while let Some(line) = read_bounded_line(reader).await? {
+        let len = line.len();
         let Ok(response) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
         let id = response.get("id").and_then(Value::as_i64);
         if id.is_some_and(|id| ids.contains(&id)) && response.get("method").is_none() {
-            return Ok(Some(response));
+            return Ok(Some((response, len)));
         }
     }
     Ok(None)
+}
+
+/// Reads lines until a response (not a request) with one of `ids` arrives; `None` at EOF.
+pub async fn read_response(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    ids: &[i64],
+) -> std::io::Result<Option<Value>> {
+    Ok(read_response_sized(reader, ids)
+        .await?
+        .map(|(resp, _)| resp))
 }
 
 fn pick_version(supported: &[&str], cmd: &str) -> Result<Probe> {
@@ -201,9 +225,12 @@ async fn initialize(
         } else {
             &[expected_init_id]
         };
-        let response = read_response(reader, ids)
-            .await?
-            .with_context(|| format!("MCP server '{}' exited before returning initialize", cmd))?;
+        let response = read_response(reader, ids).await?.with_context(|| {
+            format!(
+                "MCP server '{}' exited before returning initialize",
+                safe(cmd)
+            )
+        })?;
         if response.get("id").and_then(Value::as_i64) == Some(DISCOVER_ID) {
             watch = false;
             match classify_probe(&response, cmd)? {
@@ -232,7 +259,7 @@ async fn initialize(
                 send(stdin, &retry).await?;
                 continue;
             }
-            bail!("MCP server '{}' rejected initialization", cmd);
+            bail!("MCP server '{}' rejected initialization", safe(cmd));
         };
         let negotiated = match result.get("protocolVersion").and_then(Value::as_str) {
             Some(answer) => *LEGACY_VERSIONS
@@ -248,7 +275,8 @@ async fn initialize(
             None => {
                 eprintln!(
                     "[moat:codegen] Warning: MCP server '{}' sent no protocolVersion; assuming {}",
-                    cmd, current_version
+                    safe(cmd),
+                    current_version
                 );
                 current_version
             }
@@ -271,6 +299,7 @@ async fn list_tools(
     let mut all_tools: Vec<Value> = Vec::new();
     let mut seen_cursors: HashSet<String> = HashSet::new();
     let mut cursor: Option<String> = None;
+    let mut total_bytes: usize = 0;
     for page in 1..=MAX_PAGES {
         let id = FIRST_LIST_ID + page as i64 - 1;
         let mut params = serde_json::Map::new();
@@ -286,59 +315,89 @@ async fn list_tools(
         }
         send(stdin, &request).await?;
 
-        let response = read_response(reader, &[id])
-            .await?
-            .with_context(|| format!("MCP server '{}' exited before returning tools/list", cmd))?;
+        let (mut response, page_bytes) =
+            read_response_sized(reader, &[id]).await?.with_context(|| {
+                format!(
+                    "MCP server '{}' exited before returning tools/list",
+                    safe(cmd)
+                )
+            })?;
+        total_bytes = total_bytes.saturating_add(page_bytes);
+        if total_bytes > MAX_TOTAL_PAGE_BYTES {
+            bail!(
+                "MCP server '{}' exceeded {} bytes across tools/list pages",
+                safe(cmd),
+                MAX_TOTAL_PAGE_BYTES
+            );
+        }
         if let Some(err) = response.get("error") {
             bail!(
                 "MCP server '{}' returned error on tools/list page {}: {}",
                 safe(cmd),
                 page,
-                safe(&err.to_string())
+                safe_short(&err.to_string(), MAX_ERROR_CHARS)
             );
         }
-        let result = response
-            .get("result")
+        let result_val = response
+            .get_mut("result")
             .filter(|r| r.is_object())
             .with_context(|| {
                 format!(
                     "MCP server '{}' returned invalid tools/list result on page {}",
-                    cmd, page
+                    safe(cmd),
+                    page
                 )
             })?;
-        check_result_type(result, cmd, "tools/list")?;
-        let page_tools = result
-            .get("tools")
-            .and_then(Value::as_array)
-            .with_context(|| {
-                format!(
-                    "MCP server '{}' missing 'result.tools' array on page {}",
-                    cmd, page
-                )
-            })?;
-        all_tools.extend(page_tools.iter().cloned());
-
-        match result
+        check_result_type(result_val, cmd, "tools/list")?;
+        let result = result_val.as_object_mut().expect("checked is_object");
+        let next_cursor = result
             .get("nextCursor")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-        {
+            .map(str::to_string);
+        let page_tools = result
+            .get_mut("tools")
+            .and_then(Value::as_array_mut)
+            .with_context(|| {
+                format!(
+                    "MCP server '{}' missing 'result.tools' array on page {}",
+                    safe(cmd),
+                    page
+                )
+            })?;
+        if all_tools.len().saturating_add(page_tools.len()) > MAX_TOTAL_TOOLS {
+            bail!(
+                "MCP server '{}' exceeded {} total tools across tools/list pages",
+                safe(cmd),
+                MAX_TOTAL_TOOLS
+            );
+        }
+        all_tools.append(page_tools);
+
+        match next_cursor {
             Some(next) => {
-                if !seen_cursors.insert(next.to_string()) {
+                if next.len() > MAX_CURSOR_BYTES {
+                    bail!(
+                        "MCP server '{}' returned oversized pagination cursor on page {}",
+                        safe(cmd),
+                        page
+                    );
+                }
+                if !seen_cursors.insert(next.clone()) {
                     bail!(
                         "MCP server '{}' repeated pagination cursor '{}'",
                         safe(cmd),
-                        safe(next)
+                        safe_short(&next, 128)
                     );
                 }
-                cursor = Some(next.to_string());
+                cursor = Some(next);
             }
             None => return Ok(json!({ "tools": all_tools })),
         }
     }
     bail!(
         "MCP server '{}' exceeded {} tools/list pages without finishing",
-        cmd,
+        safe(cmd),
         MAX_PAGES
     )
 }
@@ -528,5 +587,78 @@ mod tests {
         .unwrap();
         assert_eq!(era, Era::Legacy("2025-06-18"));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_tools_rejects_oversized_cursor_too_many_tools_and_truncates_errors() {
+        use tokio::io::BufReader;
+        // 1. Oversized nextCursor rejected.
+        let (mut cw, sr) = tokio::io::duplex(16 * 1024);
+        let (mut sw, cr) = tokio::io::duplex(16 * 1024);
+        let mut cr = BufReader::new(cr);
+        let srv = tokio::spawn(async move {
+            let mut lines = BufReader::new(sr).lines();
+            let _ = lines.next_line().await.unwrap().unwrap();
+            let cursor = "c".repeat(MAX_CURSOR_BYTES + 1);
+            send(
+                &mut sw,
+                &json!({"jsonrpc":"2.0","id":FIRST_LIST_ID,"result":{"tools":[],"nextCursor":cursor}}),
+            )
+            .await
+            .unwrap();
+        });
+        let err = list_tools(&mut cw, &mut cr, "mock", Era::Legacy(LEGACY_VERSIONS[0]))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cursor"), "{err}");
+        srv.await.unwrap();
+
+        // 2. Total tools exceeding MAX_TOTAL_TOOLS rejected.
+        let (mut cw, sr) = tokio::io::duplex(512 * 1024);
+        let (mut sw, cr) = tokio::io::duplex(512 * 1024);
+        let mut cr = BufReader::new(cr);
+        let srv = tokio::spawn(async move {
+            let mut lines = BufReader::new(sr).lines();
+            let _ = lines.next_line().await.unwrap().unwrap();
+            let tools: Vec<Value> = (0..=MAX_TOTAL_TOOLS)
+                .map(|i| json!({"name": format!("t{i}")}))
+                .collect();
+            send(
+                &mut sw,
+                &json!({"jsonrpc":"2.0","id":FIRST_LIST_ID,"result":{"tools":tools}}),
+            )
+            .await
+            .unwrap();
+        });
+        let err = list_tools(&mut cw, &mut cr, "mock", Era::Legacy(LEGACY_VERSIONS[0]))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("total tools"), "{err}");
+        srv.await.unwrap();
+
+        // 3. Huge error JSON is truncated.
+        let (mut cw, sr) = tokio::io::duplex(16 * 1024);
+        let (mut sw, cr) = tokio::io::duplex(16 * 1024);
+        let mut cr = BufReader::new(cr);
+        let srv = tokio::spawn(async move {
+            let mut lines = BufReader::new(sr).lines();
+            let _ = lines.next_line().await.unwrap().unwrap();
+            send(
+                &mut sw,
+                &json!({"jsonrpc":"2.0","id":FIRST_LIST_ID,"error":{"code":-32000,"message":"e".repeat(2000)}}),
+            )
+            .await
+            .unwrap();
+        });
+        let err = list_tools(&mut cw, &mut cr, "mock", Era::Legacy(LEGACY_VERSIONS[0]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.len() < 700 && err.contains("..."),
+            "len={}: {err}",
+            err.len()
+        );
+        srv.await.unwrap();
     }
 }

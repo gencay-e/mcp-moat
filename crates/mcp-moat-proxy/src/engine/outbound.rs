@@ -71,6 +71,28 @@ pub(super) async fn finish(
     false
 }
 
+fn safe_error_id(id: &serde_json::Value, dlp: &DlpEngine) -> Option<serde_json::Value> {
+    match id {
+        serde_json::Value::Number(n) => Some(serde_json::Value::Number(n.clone())),
+        serde_json::Value::String(s) => Some(serde_json::Value::String(dlp.sanitize_text(s).0)),
+        _ => None,
+    }
+}
+
+async fn write_error_line<W: AsyncWrite + Unpin>(
+    client_out: &Arc<Mutex<W>>,
+    delivery: &Delivery,
+    answer: &serde_json::Value,
+) -> bool {
+    let line = normalize_line_breaks(&answer.to_string());
+    delivery.start();
+    let mut out = client_out.lock().await;
+    let written = out.write_all(format!("{line}\n").as_bytes()).await;
+    let ok = written.and(out.flush().await).is_ok();
+    delivery.done();
+    ok
+}
+
 pub(super) async fn run<W>(
     child_stdout: tokio::process::ChildStdout,
     client_out_for_outbound: Arc<Mutex<W>>,
@@ -98,7 +120,10 @@ pub(super) async fn run<W>(
         };
         match line_res {
             Ok(line) => {
-                let mut trimmed = mcp_moat_core::repair_numbers(line.trim());
+                let mut trimmed = mcp_moat_core::repair_numbers(
+                    line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                        .trim_end(),
+                );
                 if trimmed.is_empty() {
                     continue;
                 }
@@ -113,12 +138,13 @@ pub(super) async fn run<W>(
                 // moat cannot check a message that it cannot read, but a client could still read it.
                 // Batches are no part of the protocol any more. Other output, such as a line of a
                 // log, is no message.
-                let is_batch = trimmed
-                    .strip_prefix('[')
-                    .is_some_and(|rest| rest.trim_start().starts_with('{'));
+                let is_batch = message.as_ref().is_some_and(serde_json::Value::is_array)
+                    || trimmed
+                        .strip_prefix('[')
+                        .is_some_and(|rest| rest.trim_start().starts_with('{'));
                 if is_batch || (message.is_none() && trimmed.starts_with('{')) {
                     warn!("Server message that cannot be checked was withheld");
-                    log_outbound(
+                    let audited = log_outbound(
                         AuditDirection::Outbound,
                         "unreadable_message".to_string(),
                         None,
@@ -130,19 +156,74 @@ pub(super) async fn run<W>(
                         None,
                         None,
                     );
-                    let id = if is_batch {
-                        None
-                    } else {
-                        id_of_long_message(&trimmed, &trimmed)
-                    };
-                    if let Some(id) = id.filter(|_| !trimmed.contains("\"method\"")) {
-                        let answer = serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {
-                            "code": -32603,
-                            "message": "Response withheld: mcp-moat could not read it as JSON"
-                        }});
-                        let mut out = client_out_for_outbound.lock().await;
-                        let _ = out.write_all(format!("{answer}\n").as_bytes()).await;
-                        let _ = out.flush().await;
+                    if is_batch {
+                        if let Some(serde_json::Value::Array(items)) = message {
+                            const MAX_BATCH_ERROR_REPLIES: usize = 64;
+                            let msg = if audited {
+                                "Response withheld: JSON-RPC batch responses are not supported by mcp-moat"
+                            } else {
+                                "Response withheld: the audit log could not be written"
+                            };
+                            let safe_ids: Vec<_> = items
+                                .into_iter()
+                                .filter(|item| item.is_object() && item.get("method").is_none())
+                                .filter_map(|item| {
+                                    item.get("id")
+                                        .and_then(|id| safe_error_id(id, &dlp_for_stdout))
+                                })
+                                .take(MAX_BATCH_ERROR_REPLIES)
+                                .collect();
+                            if !safe_ids.is_empty() {
+                                delivery.start();
+                                let mut out = client_out_for_outbound.lock().await;
+                                let mut ok = true;
+                                for id in safe_ids {
+                                    let answer = serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32603,
+                                            "message": msg
+                                        }
+                                    });
+                                    let line = normalize_line_breaks(&answer.to_string());
+                                    if out.write_all(format!("{line}\n").as_bytes()).await.is_err()
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok {
+                                    ok = out.flush().await.is_ok();
+                                }
+                                delivery.done();
+                                if !ok {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if !has_top_level_method_bytes(trimmed.as_bytes()) {
+                        if let Some(safe_id) = id_of_long_message(&trimmed, &trimmed)
+                            .and_then(|id| safe_error_id(&id, &dlp_for_stdout))
+                        {
+                            let msg = if audited {
+                                "Response withheld: mcp-moat could not read it as JSON"
+                            } else {
+                                "Response withheld: the audit log could not be written"
+                            };
+                            let answer = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": safe_id,
+                                "error": {
+                                    "code": -32603,
+                                    "message": msg
+                                }
+                            });
+                            if !write_error_line(&client_out_for_outbound, &delivery, &answer).await
+                            {
+                                break;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -208,10 +289,14 @@ pub(super) async fn run<W>(
                         Some(redactions),
                     ) {
                         error!("Audit write failed for dlp_redaction; withholding outbound frame");
-                        let id = message
+                        if let Some(id) = message
                             .filter(|message| message.get("method").is_none())
-                            .and_then(|message| message.get("id").cloned());
-                        if let Some(id) = id {
+                            .and_then(|message| {
+                                message
+                                    .get("id")
+                                    .and_then(|id| safe_error_id(id, &dlp_for_stdout))
+                            })
+                        {
                             let err_resp = serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -220,9 +305,11 @@ pub(super) async fn run<W>(
                                     "message": "Response withheld: the audit log could not be written"
                                 }
                             });
-                            let mut out = client_out_for_outbound.lock().await;
-                            let _ = out.write_all(format!("{err_resp}\n").as_bytes()).await;
-                            let _ = out.flush().await;
+                            if !write_error_line(&client_out_for_outbound, &delivery, &err_resp)
+                                .await
+                            {
+                                break;
+                            }
                         }
                         continue;
                     }
@@ -258,6 +345,7 @@ pub(super) async fn run<W>(
                 skipped_line = true;
                 error!("Server stdout frame exceeded 16MB limit");
                 let lost_id = framed_out.decoder_mut().lost_id.take();
+                let lost_is_request = std::mem::take(&mut framed_out.decoder_mut().lost_is_request);
                 let audited = log_outbound(
                     AuditDirection::Outbound,
                     "frame_limit_exceeded".to_string(),
@@ -270,24 +358,31 @@ pub(super) async fn run<W>(
                     None,
                     None,
                 );
+                if lost_is_request {
+                    // The id belongs to the server; forwarding it could cancel a client request.
+                    continue;
+                }
                 let msg = if audited {
                     "Parse error: Server stdout frame size exceeded maximum allowed limit (16MB)"
                 } else {
                     "Response withheld: the audit log could not be written"
                 };
                 let code = if audited { -32700 } else { -32603 };
+                let safe_lost_id = lost_id
+                    .as_ref()
+                    .and_then(|id| safe_error_id(id, &dlp_for_stdout));
                 let err_resp = serde_json::json!({
                     "jsonrpc": "2.0",
                     // With its id, the client does not wait for the answer.
-                    "id": lost_id,
+                    "id": safe_lost_id,
                     "error": {
                         "code": code,
                         "message": msg
                     }
                 });
-                let mut out = client_out_for_outbound.lock().await;
-                let _ = out.write_all(format!("{}\n", err_resp).as_bytes()).await;
-                let _ = out.flush().await;
+                if !write_error_line(&client_out_for_outbound, &delivery, &err_resp).await {
+                    break;
+                }
             }
             Err(e) => {
                 debug!("Child stdout stream ended or error: {}", e);

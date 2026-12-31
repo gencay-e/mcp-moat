@@ -32,6 +32,27 @@ fn truncate_audit_payload(mut text: String) -> String {
     text
 }
 
+/// Masks and shortens a text for the log. The operator sees a call as `name [files] ({...})`: its
+/// arguments are masked by their names, like the payload, so that short passwords count too.
+fn clean(dlp: &DlpEngine, text: &str) -> String {
+    let arguments = text.strip_suffix(')').and_then(|inner| {
+        inner
+            .match_indices("({")
+            .map(|(at, _)| inner.split_at(at + 1))
+            .find(|(_, json)| serde_json::from_str::<serde_json::Value>(json).is_ok())
+    });
+    truncate_audit_payload(match arguments {
+        Some((before, json)) => {
+            format!(
+                "{}{})",
+                dlp.sanitize_text(before).0,
+                dlp.sanitize_line(json).0
+            )
+        }
+        None => dlp.sanitize_text(text).0,
+    })
+}
+
 fn file_ends_without_newline(file: &mut std::fs::File) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let mut last_byte = || -> std::io::Result<u8> {
@@ -55,15 +76,30 @@ fn open_audit_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
                 "Refusing to follow symlink at audit log path",
             ));
         }
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Audit log path is not a regular file",
+            ));
+        }
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true).create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    options.open(path)
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Audit log path is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 pub(super) fn logger(
@@ -126,24 +162,18 @@ pub(super) fn logger(
             // Sanitize decision contents (Block reason, AskOperator summary) to prevent leaking secrets in audit log
             let sanitized_decision = decision.map(|d| match d {
                 AuditDecision::Allow => AuditDecision::Allow,
-                AuditDecision::Block { reason } => {
-                    let (sanitized_reason, _) = dlp_ref.sanitize_text(&reason);
-                    AuditDecision::Block {
-                        reason: sanitized_reason,
-                    }
-                }
-                AuditDecision::AskOperator { summary } => {
-                    let (sanitized_summary, _) = dlp_ref.sanitize_text(&summary);
-                    AuditDecision::AskOperator {
-                        summary: sanitized_summary,
-                    }
-                }
+                AuditDecision::Block { reason } => AuditDecision::Block {
+                    reason: clean(&dlp_ref, &reason),
+                },
+                AuditDecision::AskOperator { summary } => AuditDecision::AskOperator {
+                    summary: clean(&dlp_ref, &summary),
+                },
             });
 
-            let sanitized_target_path = target_path.map(|p| {
-                let (sanitized, _) = dlp_ref.sanitize_text(&p);
-                sanitized
-            });
+            // These come from the client as well.
+            let sanitized_target_path = target_path.map(|p| clean(&dlp_ref, &p));
+            let method = clean(&dlp_ref, &method);
+            let tool_name = tool_name.map(|name| clean(&dlp_ref, &name));
 
             let now_sec = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -152,6 +182,9 @@ pub(super) fn logger(
             let timestamp = format!("{}Z", now_sec);
 
             let _write_guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if audit_failed_for_logger.load(Ordering::Acquire) {
+                return false;
+            }
             let event = {
                 let mut chain = chain_ref.lock().unwrap_or_else(|e| e.into_inner());
                 chain.create_event(
@@ -215,6 +248,26 @@ pub(super) fn logger(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn masks_short_passwords_by_name_and_limits_the_size() {
+        let dlp = super::DlpEngine::new();
+        let call = r#"login [a ({b.txt] ({"password":"hunt3r2","note":"({x"})"#;
+        for prefix in ["", "Command contains dangerous shell metacharacters: "] {
+            let text = super::clean(&dlp, &format!("{prefix}{call}"));
+            assert!(
+                text.starts_with(&format!("{prefix}login [a ({{b.txt] (")),
+                "{text}"
+            );
+            assert!(!text.contains("hunt3r2") && text.contains("({x"), "{text}");
+        }
+        let many = format!(r#"{}login({{"password":"sh0rt9"}})"#, "({".repeat(500));
+        assert!(!super::clean(&dlp, &many).contains("sh0rt9"));
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        assert!(!super::clean(&dlp, &token).contains("a1B2"));
+        let long = format!(r#"write_file({{"content":"{}"}})"#, "x".repeat(300_000));
+        assert!(super::clean(&dlp, &long).len() < 5_000);
+    }
+
     #[test]
     fn finds_half_a_record_at_the_end() {
         let path = std::env::temp_dir().join(format!("moat-half-record-{}", std::process::id()));

@@ -57,7 +57,7 @@ fn git_mode_single(call: &ToolCallParams) -> GitMode {
         "ls",
         "describe",
     ];
-    const CHANGE_FLAGS: [&str; 8] = [
+    const CHANGE_FLAGS: [&str; 11] = [
         "delete",
         "remove",
         "rename",
@@ -66,79 +66,102 @@ fn git_mode_single(call: &ToolCallParams) -> GitMode {
         "prune",
         "move",
         "copy",
+        "amend",
+        "noverify",
+        "force",
     ];
+    const PROSE_KEYS: [&str; 7] = [
+        "message",
+        "commitmessage",
+        "annotationmessage",
+        "title",
+        "body",
+        "content",
+        "description",
+    ];
+    const MAX_GIT_MODE_DEPTH: usize = 64;
+    fn scan_value(value: &serde_json::Value, is_remote: bool, depth: usize) -> GitMode {
+        if depth >= MAX_GIT_MODE_DEPTH {
+            return GitMode::Change;
+        }
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut mode = GitMode::Read;
+                for (key, value) in map {
+                    let key = norm_key(key);
+                    if PROSE_KEYS.contains(&key.as_str()) && !value.is_object() && !value.is_array()
+                    {
+                        continue;
+                    }
+                    let text = value.as_str().map(|text| text.trim().to_lowercase());
+                    let is_truthy = !value.is_null()
+                        && value != &serde_json::Value::Bool(false)
+                        && value != &serde_json::Value::from(0)
+                        && !text
+                            .as_deref()
+                            .is_some_and(|t| matches!(t, "" | "false" | "0" | "no"));
+                    let found =
+                        if ["mode", "operation", "action", "subcommand"].contains(&key.as_str()) {
+                            match value {
+                                serde_json::Value::Null => GitMode::Read,
+                                serde_json::Value::String(_) => {
+                                    let t = text.as_deref().unwrap_or("");
+                                    let normalized = t.trim_start_matches('-');
+                                    let first = normalized.split(['-', '_', ' ']).next();
+                                    if READ_MODES.contains(&normalized) {
+                                        GitMode::Read
+                                    } else if !is_remote
+                                        && first == Some("create")
+                                        && normalized == "create"
+                                    {
+                                        GitMode::Create
+                                    } else {
+                                        // Fail closed: any unknown, mutating, or short-flag mode (e.g.
+                                        // -m, -D, seturl, create on git_remote, force-create) is
+                                        // treated as a Change.
+                                        GitMode::Change
+                                    }
+                                }
+                                _ => GitMode::Change,
+                            }
+                        } else if CHANGE_FLAGS.contains(&key.as_str()) && is_truthy {
+                            GitMode::Change
+                        } else if key == "create" && is_truthy {
+                            if is_remote {
+                                GitMode::Change
+                            } else {
+                                GitMode::Create
+                            }
+                        } else {
+                            scan_value(value, is_remote, depth + 1)
+                        };
+                    if found > mode {
+                        mode = found;
+                    }
+                    if matches!(value, serde_json::Value::String(_)) && has_changing_option(value) {
+                        return GitMode::Change;
+                    }
+                }
+                mode
+            }
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(|item| scan_value(item, is_remote, depth + 1))
+                .max()
+                .unwrap_or(GitMode::Read),
+            serde_json::Value::String(_) if has_changing_option(value) => GitMode::Change,
+            _ => GitMode::Read,
+        }
+    }
     let is_remote = call
         .name
         .to_ascii_lowercase()
         .replace('-', "_")
         .starts_with("git_remote");
-    let args = call.arguments.as_ref().and_then(|args| args.as_object());
-    let mut mode = GitMode::Read;
-    let is_forced = args.into_iter().flatten().any(|(key, value)| {
-        norm_key(key) == "force"
-            && (value.as_bool() == Some(true)
-                || value.as_i64() == Some(1)
-                || value.as_str().is_some_and(|s| {
-                    matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
-                }))
-    });
-    for (key, value) in args.into_iter().flatten() {
-        let key = norm_key(key);
-        let text = value.as_str().map(|text| text.trim().to_lowercase());
-        let is_truthy = !value.is_null()
-            && value != &serde_json::Value::Bool(false)
-            && value != &serde_json::Value::from(0)
-            && !text
-                .as_deref()
-                .is_some_and(|t| matches!(t, "" | "false" | "0" | "no"));
-        let found = match text.as_deref() {
-            Some(t) if ["mode", "operation", "action", "subcommand"].contains(&key.as_str()) => {
-                let normalized = t.trim_start_matches('-');
-                let first = normalized.split(['-', '_', ' ']).next();
-                if READ_MODES.contains(&normalized) {
-                    GitMode::Read
-                } else if !is_remote && first == Some("create") && normalized == "create" {
-                    GitMode::Create
-                } else {
-                    // Fail closed: any unknown, mutating, or short-flag mode (e.g. -m, -D, seturl,
-                    // create on git_remote, force-create) is treated as a Change.
-                    GitMode::Change
-                }
-            }
-            _ if CHANGE_FLAGS.contains(&key.as_str()) && is_truthy => GitMode::Change,
-            _ if key == "create" && is_truthy => {
-                if is_remote {
-                    GitMode::Change
-                } else {
-                    GitMode::Create
-                }
-            }
-            _ => GitMode::Read,
-        };
-        if found > mode {
-            mode = found;
-        }
-    }
-    if args.into_iter().flatten().any(|(key, value)| {
-        ![
-            "message",
-            "commitmessage",
-            "annotationmessage",
-            "title",
-            "body",
-            "content",
-            "description",
-        ]
-        .contains(&norm_key(key).as_str())
-            && has_changing_option(value)
-    }) {
-        return GitMode::Change;
-    }
-    // With `force`, `create` moves a branch that is already there.
-    if mode == GitMode::Create && is_forced {
-        mode = GitMode::Change;
-    }
-    mode
+    let Some(args) = call.arguments.as_ref().filter(|args| args.is_object()) else {
+        return GitMode::Read;
+    };
+    scan_value(args, is_remote, 0)
 }
 
 /// True if a text in `value` is an option of git that is not known to only read. A server can pass
@@ -327,13 +350,26 @@ fn may_contain_git_dir(folder: &Path) -> bool {
     false
 }
 
-/// The start of a pointer file (`gitdir:` or `commondir`).
+/// The start of a pointer file (`gitdir:`, `commondir`, or `alternates`). Fails closed if the
+/// file exceeds 8192 bytes instead of silently truncating.
 fn read_bounded_text(path: &Path) -> Option<String> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;
-    let mut buf = String::new();
-    file.take(8192).read_to_string(&mut buf).ok()?;
-    Some(buf)
+    let mut buf = Vec::new();
+    file.take(8193).read_to_end(&mut buf).ok()?;
+    if buf.len() > 8192 {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn is_same_child(canonical: &Path, parent: &Path, entry: &str) -> bool {
+    let ignore_case = cfg!(any(windows, target_os = "macos"));
+    canonical.parent() == Some(parent)
+        && canonical.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name == entry || (ignore_case && name.eq_ignore_ascii_case(entry))
+        })
 }
 
 impl PolicyEngine {
@@ -372,6 +408,8 @@ impl PolicyEngine {
                 "Git pointer target is empty".to_string(),
             ));
         }
+        // Reject UNC/NT/ADS/null pointers before canonicalize() touches the Windows filesystem.
+        validate_no_unc_or_device(target)?;
         let target_path = Path::new(target);
         let joined = if target_path.is_absolute() {
             target_path.to_path_buf()
@@ -393,18 +431,92 @@ impl PolicyEngine {
         Ok(canonical)
     }
 
+    fn verify_alternates(
+        &self,
+        objects_dir: &Path,
+        depth: usize,
+        visited: &mut std::collections::HashSet<PathBuf>,
+        visits: &mut usize,
+    ) -> std::result::Result<(), PathBuf> {
+        const MAX_ALTERNATE_VISITS: usize = 256;
+        if depth > 5 || *visits >= MAX_ALTERNATE_VISITS {
+            return Err(objects_dir.to_path_buf());
+        }
+        *visits += 1;
+        if std::fs::symlink_metadata(objects_dir).is_err() {
+            return Ok(());
+        }
+        let Ok(canon_objects) = objects_dir.canonicalize() else {
+            return Err(objects_dir.to_path_buf());
+        };
+        if !self.is_within_allowed_roots(&canon_objects) {
+            return Err(canon_objects);
+        }
+        if !visited.insert(canon_objects.clone()) {
+            return Ok(());
+        }
+        let info = canon_objects.join("info");
+        if std::fs::symlink_metadata(&info).is_err() {
+            return Ok(());
+        }
+        let Ok(canon_info) = info.canonicalize() else {
+            return Err(info);
+        };
+        if !self.is_within_allowed_roots(&canon_info) {
+            return Err(canon_info);
+        }
+        let alternates = canon_info.join("alternates");
+        if std::fs::symlink_metadata(&alternates).is_err() {
+            return Ok(());
+        }
+        let Ok(canon_alt) = alternates.canonicalize() else {
+            return Err(alternates);
+        };
+        if !self.is_within_allowed_roots(&canon_alt) || !canon_alt.is_file() {
+            return Err(canon_alt);
+        }
+        let Some(text) = read_bounded_text(&canon_alt) else {
+            return Err(canon_alt);
+        };
+        let mut seen_entries = std::collections::HashSet::new();
+        for line in text.lines() {
+            let entry = line.trim();
+            if entry.is_empty() || entry.starts_with('#') || !seen_entries.insert(entry) {
+                continue;
+            }
+            if entry.starts_with('"') {
+                return Err(canon_objects.join(entry));
+            }
+            let alt_objects = self
+                .verify_pointer_target(&canon_objects, entry)
+                .map_err(|_| canon_objects.join(entry))?;
+            self.verify_alternates(&alt_objects, depth + 1, visited, visits)?;
+        }
+        Ok(())
+    }
+
     fn verify_git_dir_entries(&self, git_dir: &Path) -> std::result::Result<(), PathBuf> {
+        let Ok(canon_git_dir) = git_dir.canonicalize() else {
+            return Err(git_dir.to_path_buf());
+        };
         for entry in ["config", "hooks"] {
-            let entry_path = git_dir.join(entry);
-            if std::fs::symlink_metadata(&entry_path).is_ok() {
+            let entry_path = canon_git_dir.join(entry);
+            if let Ok(meta) = std::fs::symlink_metadata(&entry_path) {
                 let Ok(canonical) = entry_path.canonicalize() else {
                     return Err(entry_path);
                 };
-                if !self.is_within_allowed_roots(&canonical) {
+                if !self.is_within_allowed_roots(&canonical)
+                    || ((meta.file_type().is_symlink()
+                        || !is_same_child(&canonical, &canon_git_dir, entry))
+                        && !is_protected_system_file(&canonical))
+                {
                     return Err(canonical);
                 }
             }
         }
+        let mut visited = std::collections::HashSet::new();
+        let mut visits = 0;
+        self.verify_alternates(&canon_git_dir.join("objects"), 0, &mut visited, &mut visits)?;
         Ok(())
     }
 
@@ -416,7 +528,7 @@ impl PolicyEngine {
         let Ok(canonical) = common.canonicalize() else {
             return Err(common);
         };
-        if !self.is_within_allowed_roots(&canonical) {
+        if !self.is_within_allowed_roots(&canonical) || !canonical.is_file() {
             return Err(canonical);
         }
         let Some(text) = read_bounded_text(&canonical) else {

@@ -106,10 +106,18 @@ fn collect_commands(
             } else {
                 [cmd_parts, arg_parts, script_parts].concat()
             };
-            // Always capture `shell` even when `command` is omitted.
-            let shell = map.iter().find(|(k, _)| norm_key(k) == "shell");
-            if let Some((_, v)) = shell {
-                commands.extend(command_text(v, custom_keys));
+            // Always capture every `shell` key even when `command` is omitted.
+            for (k, v) in map {
+                if norm_key(k) == "shell" {
+                    let text = command_text(v, custom_keys);
+                    is_empty_command |= text.is_none() && v.is_string();
+                    if let Some(shell_str) = text {
+                        commands.push(shell_str.clone());
+                        if !parts.is_empty() {
+                            commands.push(format!("{shell_str} {}", parts.join(" ")));
+                        }
+                    }
+                }
             }
             if !parts.is_empty() || is_empty_command {
                 commands.push(parts.join(" "));
@@ -152,7 +160,9 @@ pub(super) fn has_command_key(val: &serde_json::Value, custom_keys: &[String]) -
     match val {
         serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
             let key = norm_key(k);
-            ((is_command_key(&key) || custom_keys.iter().any(|custom| norm_key(custom) == key))
+            ((is_command_key(&key)
+                || key == "executable"
+                || custom_keys.iter().any(|custom| norm_key(custom) == key))
                 && command_text(v, custom_keys).is_some_and(|text| !text.trim().is_empty()))
                 || has_command_key(v, custom_keys)
         }),
@@ -275,15 +285,27 @@ pub(super) fn normalize_arg_token(token: &str) -> String {
         return "/".to_string();
     }
     let slash_norm = lower.replace('\\', "/");
-    if matches!(
-        slash_norm.as_str(),
-        "/*" | "/." | "/./" | "/.." | "/../" | "/*/"
-    ) {
+    let resolves_to_root = |tail: &str| {
+        let mut resolved = Vec::new();
+        for part in tail.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    resolved.pop();
+                }
+                other => resolved.push(other),
+            }
+        }
+        resolved.is_empty() || resolved.iter().all(|s| matches!(*s, "*" | "**"))
+    };
+    if slash_norm.starts_with('/') && resolves_to_root(&slash_norm) {
         return "/".to_string();
     }
-    if slash_norm.len() == 3
+    if slash_norm.len() >= 3
         && slash_norm.as_bytes()[0].is_ascii_alphabetic()
-        && slash_norm.ends_with(":/")
+        && slash_norm.as_bytes()[1] == b':'
+        && slash_norm.as_bytes()[2] == b'/'
+        && resolves_to_root(&slash_norm[3..])
     {
         return slash_norm[..2].to_string();
     }
@@ -385,42 +407,81 @@ pub(super) fn is_nested_command_candidate(word: &str, command: &str) -> bool {
             .any(|ch| ch.is_whitespace() || SHELL_SEPARATORS.contains(&ch))
 }
 
-fn skip_line_break(chars: &mut std::iter::Peekable<std::str::Chars>) -> bool {
-    let is_crlf = chars.peek() == Some(&'\r') && chars.clone().nth(1) == Some('\n');
-    if is_crlf {
-        chars.next();
-    }
-    chars.next_if_eq(&'\n').is_some()
-}
-
 /// Secondary normalized view for obfuscated commands (cmd `^`, PowerShell backtick, Unicode
-/// dashes, and Unix backslash escapes outside Windows drive paths).
+/// dashes, and Unix backslash escapes outside Windows drive-path tokens).
 fn deobfuscate_command(cmd: &str, join_lines: bool) -> Option<String> {
-    let bytes = cmd.as_bytes();
-    let looks_windows_path =
-        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    let is_win_drive = |s: &str| {
+        let b = s.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+    };
     let mut out = String::with_capacity(cmd.len());
     let mut changed = false;
-    let mut chars = cmd.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            // At the end of a line they can join it with the next one.
-            '^' | '`' => {
+    let mut at_token_start = true;
+    let mut in_win_drive_token = false;
+    let mut chars = cmd.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch.is_whitespace() || matches!(ch, '\'' | '"') || SHELL_SEPARATORS.contains(&ch) {
+            at_token_start = true;
+            in_win_drive_token = false;
+            if ch == '`' {
                 changed = true;
                 if join_lines {
-                    skip_line_break(&mut chars);
+                    let is_crlf = chars.peek().is_some_and(|(_, c)| *c == '\r')
+                        && chars.clone().nth(1).is_some_and(|(_, c)| c == '\n');
+                    if is_crlf {
+                        chars.next();
+                    }
+                    if chars.peek().is_some_and(|(_, c)| *c == '\n') {
+                        chars.next();
+                    }
+                }
+                continue;
+            }
+            out.push(ch);
+            continue;
+        }
+        if at_token_start {
+            in_win_drive_token = is_win_drive(&cmd[idx..]);
+            at_token_start = false;
+        }
+        match ch {
+            // At the end of a line they can join it with the next one.
+            '^' => {
+                changed = true;
+                if join_lines {
+                    let is_crlf = chars.peek().is_some_and(|(_, c)| *c == '\r')
+                        && chars.clone().nth(1).is_some_and(|(_, c)| c == '\n');
+                    if is_crlf {
+                        chars.next();
+                    }
+                    if chars.peek().is_some_and(|(_, c)| *c == '\n') {
+                        chars.next();
+                    }
                 }
             }
             '\u{2013}' | '\u{2014}' | '\u{2015}' => {
                 out.push('-');
                 changed = true;
             }
-            '\\' if !looks_windows_path => {
-                if join_lines && skip_line_break(&mut chars) {
-                    changed = true;
-                    continue;
+            '\\' if !in_win_drive_token => {
+                if join_lines {
+                    let is_crlf = chars.peek().is_some_and(|(_, c)| *c == '\r')
+                        && chars.clone().nth(1).is_some_and(|(_, c)| c == '\n');
+                    if is_crlf {
+                        let mut look = chars.clone();
+                        look.next();
+                        look.next();
+                        chars = look;
+                        changed = true;
+                        continue;
+                    }
+                    if chars.peek().is_some_and(|(_, c)| *c == '\n') {
+                        chars.next();
+                        changed = true;
+                        continue;
+                    }
                 }
-                if let Some(&next) = chars.peek() {
+                if let Some(&(_, next)) = chars.peek() {
                     if next.is_ascii_alphanumeric() || matches!(next, '/' | '*' | '-' | '.' | ' ') {
                         changed = true;
                         continue;
@@ -432,6 +493,43 @@ fn deobfuscate_command(cmd: &str, join_lines: bool) -> Option<String> {
         }
     }
     changed.then_some(out)
+}
+
+/// Returns true when `git clean` is invoked directly with only known safe flags and an active
+/// `-n` / `--dry-run` before `--`. Fails closed on global options before `clean`, `-e`/`--exclude`,
+/// `--no-*`, or any unknown/abbreviated option.
+fn is_git_clean_dry_run(after_git: &[String]) -> bool {
+    if !after_git
+        .first()
+        .is_some_and(|t| t.eq_ignore_ascii_case("clean"))
+    {
+        return false;
+    }
+    let mut dry_run = false;
+    for token in &after_git[1..] {
+        if token == "--" {
+            break;
+        }
+        if !token.starts_with('-') {
+            continue;
+        }
+        match token.as_str() {
+            "--dry-run" => dry_run = true,
+            "--force" | "--quiet" | "--interactive" => {}
+            t if !t.starts_with("--")
+                && t.len() > 1
+                && t[1..]
+                    .bytes()
+                    .all(|b| matches!(b, b'q' | b'n' | b'f' | b'i' | b'd' | b'x' | b'X')) =>
+            {
+                if t[1..].contains('n') {
+                    dry_run = true;
+                }
+            }
+            _ => return false,
+        }
+    }
+    dry_run
 }
 
 /// Applies configured regex rules to the command and bounded candidate
@@ -537,8 +635,8 @@ pub(super) fn command_matches_regex(cmd: &str, re: &regex::Regex) -> bool {
                 return true;
             }
         }
-
         let segments = tokenize_command_segments(cmd);
+
         for segment in &segments {
             let starts = if anchored { segment.len() } else { 1 };
             for start in 0..starts {
@@ -623,10 +721,18 @@ pub(super) fn match_blocked_command(
     // are tokenized recursively so a destructive command hidden inside a string is still detected.
     // The input must shrink and remain within the analysis budget.
     if segments.iter().flatten().any(|token| {
-        if is_nested_command_candidate(token, cmd)
-            && match_blocked_command(token, blocked, depth + 1, budget)
-        {
-            return true;
+        if is_nested_command_candidate(token, cmd) {
+            if match_blocked_command(token, blocked, depth + 1, budget) {
+                return true;
+            }
+            for clean in [false, true]
+                .into_iter()
+                .filter_map(|join| deobfuscate_command(token, join))
+            {
+                if match_blocked_command(&clean, blocked, depth + 1, budget) {
+                    return true;
+                }
+            }
         }
         if token.contains([',', '[', ']', '{', '}']) && token.len() < cmd.len() {
             let spaced = token.replace([',', '[', ']', '{', '}'], " ");
@@ -642,7 +748,7 @@ pub(super) fn match_blocked_command(
     }
 
     // A single-token rule such as `mkfs` matches the program anywhere in the
-    // pipeline (including wrappers like sudo) and versioned names (mkfs.ext4).
+    // pipeline (including wrappers and compound groups) and versioned names (mkfs.ext4).
     if blocked_tokens.len() == 1 {
         let target = normalize_program_token(&blocked_tokens[0]);
         return segments.iter().flatten().any(|token| {
@@ -666,6 +772,14 @@ pub(super) fn match_blocked_command(
             occurrences += 1;
             if occurrences > 32 {
                 return true;
+            }
+
+            if blocked_program == "git"
+                && blocked_args.first().map(String::as_str) == Some("clean")
+                && !blocked_flags.iter().any(|f| f == "-n" || f == "--dry-run")
+                && is_git_clean_dry_run(&segment[start + 1..])
+            {
+                continue;
             }
 
             let rest = expand_short_flags(&blocked_program, &segment[start + 1..]);

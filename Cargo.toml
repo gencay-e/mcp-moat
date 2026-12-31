@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 # Oldest Rust that builds the workspace: sha2 0.11 needs 1.88. Checked by the msrv job in CI.
 rust-version = "1.88"
@@ -18,7 +18,7 @@ repository = "https://github.com/gencay-e/mcp-moat"
 homepage = "https://github.com/gencay-e/mcp-moat"
 readme = "README.md"
 description = "Stdio policy proxy for Model Context Protocol (MCP) servers"
-keywords = ["mcp", "security", "proxy", "cli", "ai-agents"]
+keywords = ["mcp", "security", "proxy", "firewall", "ai-agents"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]

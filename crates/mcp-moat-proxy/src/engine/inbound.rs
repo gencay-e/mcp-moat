@@ -23,14 +23,49 @@ pub(super) struct Inbound<R, W> {
     pub approval_tasks_inbound: Arc<Mutex<JoinSet<()>>>,
 }
 
-/// True if a number in `value` is not written in `line` as moat reads it.
-fn has_rounded_number(value: &serde_json::Value, line: &str) -> bool {
-    match value {
-        serde_json::Value::Number(number) => number.is_f64() && !line.contains(&number.to_string()),
-        serde_json::Value::Array(items) => items.iter().any(|v| has_rounded_number(v, line)),
-        serde_json::Value::Object(map) => map.values().any(|v| has_rounded_number(v, line)),
-        _ => false,
+/// True if any JSON number token in `line` loses precision or differs from `serde_json::Number`'s
+/// canonical string form (for example `9007199254740993.0`, `18446744073709551616`, `1e0`).
+fn has_rounded_json_number(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'-' || b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit()
+                    || matches!(bytes[i], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                i += 1;
+            }
+            let tok = &line[start..i];
+            match serde_json::from_str::<serde_json::Number>(tok) {
+                Ok(n) if n.to_string() == tok => {}
+                _ => return true,
+            }
+            continue;
+        }
+        i += 1;
     }
+    false
 }
 
 async fn send_queued<W: AsyncWrite + Unpin>(
@@ -516,6 +551,10 @@ where
                             action_summary,
                         } => {
                             if policy.config().monitor_mode {
+                                eprintln!(
+                                    "[mcp-moat:MONITOR] Bypassing prompt for tool '{}' (approval required). Forwarding request.",
+                                    log_token(&tool_name)
+                                );
                                 if has_audit {
                                     log_inbound(
                                         AuditDirection::Inbound,
@@ -567,6 +606,8 @@ where
                             let is_action_scoped = is_cmd
                                 || is_protected_target
                                 || is_git_change
+                                || (PolicyEngine::is_git_tool(&tool_name)
+                                    && !policy.is_listed_allowed(&tool_name))
                                 || (!policy.is_listed_allowed(&tool_name)
                                     && is_write_call
                                     && policy.is_non_file_tool(&tool_name));
@@ -610,13 +651,12 @@ where
                                 "this tool this session"
                             };
 
-                            // A number that JSON readers round (`18446744073709551616`) would make
-                            // different calls look the same.
-                            let has_rounded_number = tool_call
-                                .arguments
-                                .as_ref()
-                                .is_some_and(|args| has_rounded_number(args, trimmed));
-                            let is_already_approved = {
+                            // A number that JSON readers round (`18446744073709551616`,
+                            // `9007199254740993.0`) would make different calls look the same.
+                            let has_rounded_number = has_rounded_json_number(trimmed);
+                            let is_already_approved = if has_rounded_number {
+                                false
+                            } else {
                                 let cache = session_cache.lock().await;
                                 if is_require_approval_write {
                                     cache.is_write_target_set_allowed(
@@ -759,6 +799,15 @@ where
                                 }
                             };
 
+                            if shutdown_cancel.load(Ordering::Acquire) {
+                                approval_audit.finish("Cancelled");
+                                continue;
+                            }
+                            active_approvals.lock().await.reserve(
+                                approval_token,
+                                req_id_for_map,
+                                Arc::clone(&cancel_flag),
+                            );
                             let abort_handle = approval_tasks_inbound.lock().await.spawn(async move {
                                 // Only one blocking thread ever waits on the console at a time.
                                 let Ok(console_turn) = console_gate_ref.acquire().await else {
@@ -777,6 +826,12 @@ where
 
                                 let (reply, decision) = oneshot::channel();
                                 tokio::task::spawn_blocking(move || {
+                                    if reply.is_closed()
+                                        || cancel_for_blocking.load(Ordering::Acquire)
+                                        || shutdown_for_blocking.load(Ordering::Acquire)
+                                    {
+                                        return;
+                                    }
                                     // Perform disk I/O and Myers diff in dedicated blocking threadpool
                                     let diff_preview = if let (Some(path), Some(content)) =
                                         (&diff_target, &diff_content)
@@ -798,7 +853,9 @@ where
                                     // A concurrent request might have been approved with AllowAlways in the meantime!
                                     let clears_at_prompt = {
                                         let cache = session_cache_for_prompt.blocking_lock();
-                                        let allowed = if is_require_approval_write {
+                                        let allowed = if has_rounded_number {
+                                            false
+                                        } else if is_require_approval_write {
                                             cache.is_write_target_set_allowed(
                                                 &write_cache_key_for_prompt,
                                                 &canonical_write_targets_for_prompt,
@@ -852,17 +909,24 @@ where
                                         (ApprovalDecision::Deny, crate::DenyCause::NoTerminal)
                                     };
                                     // Store AllowAlways BEFORE releasing `console_ref` so the next waiter sees it.
-                                    if outcome.0 == ApprovalDecision::AllowAlways && !reply.is_closed()
+                                    let mut effective_decision = outcome.0;
+                                    if outcome.0 == ApprovalDecision::AllowAlways
+                                        && !reply.is_closed()
+                                        && !cancel_for_blocking.load(Ordering::Acquire)
+                                        && !shutdown_for_blocking.load(Ordering::Acquire)
                                     {
                                         let mut cache = session_cache_for_prompt.blocking_lock();
                                         if cache.clears() != clears_at_prompt || has_rounded_number {
                                             // The tools changed while the prompt was open, or
                                             // the call is not exact: it counts for this call only.
+                                            effective_decision = ApprovalDecision::AllowOnce;
                                         } else if is_require_approval_write {
-                                            cache.allow_write_target_set(
+                                            if !cache.allow_write_target_set(
                                                 &write_cache_key_for_prompt,
                                                 &canonical_write_targets_for_prompt,
-                                            );
+                                            ) {
+                                                effective_decision = ApprovalDecision::AllowOnce;
+                                            }
                                         } else if is_action_scoped {
                                             cache.allow_action(&cached_action_for_prompt);
                                         } else {
@@ -872,7 +936,10 @@ where
                                             );
                                         }
                                     }
-                                    let _ = reply.send(PromptOutcome::Decision(outcome.0, outcome.1));
+                                    let _ = reply.send(PromptOutcome::Decision(
+                                        effective_decision,
+                                        outcome.1,
+                                    ));
                                 });
                                 let outcome = decision.await.unwrap_or(PromptOutcome::Decision(
                                     ApprovalDecision::Deny,
@@ -950,12 +1017,10 @@ where
                                     }
                                 }
                             });
-                            active_approvals.lock().await.insert(
-                                approval_token,
-                                req_id_for_map,
-                                abort_handle,
-                                cancel_flag,
-                            );
+                            active_approvals
+                                .lock()
+                                .await
+                                .attach_handle(approval_token, abort_handle);
                         }
                     }
                     continue;

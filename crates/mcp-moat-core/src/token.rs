@@ -199,7 +199,15 @@ impl TokenOptimizer {
 
         let result_obj = match root.get_mut("result").and_then(|r| r.as_object_mut()) {
             Some(obj) => obj,
-            None => return (line.to_string(), stats),
+            None => {
+                if force_reserialize {
+                    return (
+                        serde_json::to_string(&root).unwrap_or_else(|_| line.to_string()),
+                        stats,
+                    );
+                }
+                return (line.to_string(), stats);
+            }
         };
 
         // 1. Handle `tools/list` response optimization
@@ -246,30 +254,28 @@ impl TokenOptimizer {
             for key in ["content", "contents"] {
                 if let Some(Value::Array(items)) = result_obj.get_mut(key) {
                     for item in items.iter_mut() {
-                        // The text, or the one of an embedded resource.
-                        let pointer = ["/text", "/resource/text"]
-                            .into_iter()
-                            .find(|pointer| item.pointer(pointer).is_some_and(Value::is_string));
-                        if let Some(Value::String(text)) =
-                            pointer.and_then(|pointer| item.pointer_mut(pointer))
-                        {
-                            if stats.outputs_truncated > 0 {
-                                // One note is enough; one for each block would add text.
-                                if !text.is_empty() {
-                                    text.clear();
+                        // Check both plain text and embedded resource text against the shared budget.
+                        for pointer in ["/text", "/resource/text"] {
+                            if let Some(Value::String(text)) = item.pointer_mut(pointer) {
+                                if stats.outputs_truncated > 0 {
+                                    // One note is enough; one for each block would add text.
+                                    if !text.is_empty() {
+                                        text.clear();
+                                        stats.outputs_truncated += 1;
+                                    }
+                                } else if text.len() > remaining {
+                                    let safe_prefix =
+                                        truncate_utf8_safe(text, remaining).to_string();
+                                    let excess = text.len() - safe_prefix.len();
+                                    *text = format!(
+                                        "{}\n...[MCP-MOAT TOKEN GUARD: truncated {} bytes (context budget: {} bytes). Refine query or use line ranges.]",
+                                        safe_prefix, excess, limit
+                                    );
+                                    remaining = 0;
                                     stats.outputs_truncated += 1;
+                                } else {
+                                    remaining = remaining.saturating_sub(text.len());
                                 }
-                            } else if text.len() > remaining {
-                                let safe_prefix = truncate_utf8_safe(text, remaining).to_string();
-                                let excess = text.len() - safe_prefix.len();
-                                *text = format!(
-                                    "{}\n...[MCP-MOAT TOKEN GUARD: truncated {} bytes (context budget: {} bytes). Refine query or use line ranges.]",
-                                    safe_prefix, excess, limit
-                                );
-                                remaining = 0;
-                                stats.outputs_truncated += 1;
-                            } else {
-                                remaining = remaining.saturating_sub(text.len());
                             }
                         }
                     }
@@ -333,28 +339,36 @@ fn json_serialized_len(value: &Value) -> usize {
     counter.0
 }
 
-/// Cuts structured data to about `budget` bytes. Lists lose their last items and long strings
-/// their end. When budget hits 0, remaining non-essential strings are truncated cleanly without
-/// repeating long markers.
+/// Cuts structured data to about `budget` bytes (plus bounded metadata `slack`). Lists lose
+/// their last items, long strings their end, and oversized keys/containers are dropped once budget
+/// and slack are exhausted.
 fn fit_budget(value: &mut Value, budget: &mut usize) {
+    let mut slack = 256usize;
+    fit_budget_inner(value, budget, &mut slack);
+}
+
+fn fit_budget_inner(value: &mut Value, budget: &mut usize, slack: &mut usize) {
     const SHORT: usize = 64;
     match value {
-        Value::String(text) if text.len() > SHORT.max(*budget) => {
-            if *budget == 0 {
-                text.clear();
+        Value::String(text) if *budget == 0 => {
+            if text.len() <= SHORT && *slack >= text.len() {
+                *slack -= text.len();
             } else {
-                *text = format!(
-                    "{}\n...[MCP-MOAT TOKEN GUARD: truncated]",
-                    truncate_utf8_safe(text, *budget)
-                );
-                *budget = 0;
+                text.clear();
             }
+        }
+        Value::String(text) if text.len() > SHORT.max(*budget) => {
+            *text = format!(
+                "{}\n...[MCP-MOAT TOKEN GUARD: truncated]",
+                truncate_utf8_safe(text, *budget)
+            );
+            *budget = 0;
         }
         Value::String(text) => *budget = budget.saturating_sub(text.len()),
         Value::Array(items) => {
             let mut kept = 0;
             while kept < items.len() && *budget > 0 {
-                fit_budget(&mut items[kept], budget);
+                fit_budget_inner(&mut items[kept], budget, slack);
                 *budget = budget.saturating_sub(2);
                 kept += 1;
             }
@@ -364,15 +378,38 @@ fn fit_budget(value: &mut Value, budget: &mut usize) {
             // An object this large is a list by name, not a set of fields.
             let is_list = map.len() > 100;
             map.retain(|key, value| {
-                if is_list && *budget == 0 {
-                    return false;
+                let key_cost = key.len().saturating_add(4);
+                if *budget == 0 {
+                    if is_list || key_cost > *slack {
+                        return false;
+                    }
+                    *slack -= key_cost;
+                    fit_budget_inner(value, budget, slack);
+                    !(matches!(value, Value::Object(_) | Value::Array(_))
+                        && *budget == 0
+                        && *slack == 0)
+                } else {
+                    if key_cost > budget.saturating_add(*slack) {
+                        return false;
+                    }
+                    if key_cost > *budget {
+                        *slack -= key_cost - *budget;
+                        *budget = 0;
+                    } else {
+                        *budget -= key_cost;
+                    }
+                    fit_budget_inner(value, budget, slack);
+                    true
                 }
-                *budget = budget.saturating_sub(key.len());
-                fit_budget(value, budget);
-                true
             });
         }
-        _ => *budget = budget.saturating_sub(4),
+        _ => {
+            if *budget > 0 {
+                *budget = budget.saturating_sub(4);
+            } else {
+                *slack = slack.saturating_sub(4);
+            }
+        }
     }
 }
 

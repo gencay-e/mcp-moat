@@ -13,14 +13,32 @@ documentation = "https://github.com/gencay-e/mcp-moat#readme"
 keywords.workspace = true
 categories.workspace = true
 
+# `cargo binstall mcp-moat` takes the binaries of the GitHub release.
+[package.metadata.binstall]
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/moat-linux-x86_64.tar.gz"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/moat-macos-aarch64.tar.gz"
+
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/moat-macos-x86_64.tar.gz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/moat-windows-x86_64.zip"
+pkg-fmt = "zip"
+
 [[bin]]
 name = "moat"
 path = "src/main.rs"
 
 [dependencies]
-mcp-moat-core = { path = "../mcp-moat-core", version = "0.8.0" }
-mcp-moat-proxy = { path = "../mcp-moat-proxy", version = "0.8.0" }
-mcp-moat-tty = { path = "../mcp-moat-tty", version = "0.8.0" }
+mcp-moat-core = { path = "../mcp-moat-core", version = "0.8.1" }
+mcp-moat-proxy = { path = "../mcp-moat-proxy", version = "0.8.1" }
+mcp-moat-tty = { path = "../mcp-moat-tty", version = "0.8.1" }
 clap.workspace = true
 clap_complete.workspace = true
 tokio.workspace = true

@@ -62,7 +62,7 @@ pub(super) fn is_http_url(s: &str) -> bool {
 }
 
 /// Addresses of a remote host that git or a browser takes: `ssh://`, `wss://`, `git@host:a/b.git`.
-fn is_remote_url(s: &str) -> bool {
+pub(super) fn is_remote_url(s: &str) -> bool {
     let lower = s.trim().to_ascii_lowercase();
     if ["ssh://", "git://", "ws://", "wss://"]
         .iter()
@@ -85,13 +85,68 @@ fn is_remote_url(s: &str) -> bool {
 
 /// `http://x/../../../a` is a path for a server that joins it with a folder.
 fn leaves_its_start(url: &str) -> bool {
-    let mut depth = 0;
-    url.split(['/', '\\'])
+    let decoded = percent_decode_repeatedly(url.trim());
+    let is_dotdot_host = |auth: &str| {
+        let after_user = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+        let host = after_user
+            .split([':', '?', '#'])
+            .next()
+            .unwrap_or(after_user);
+        host == ".."
+    };
+    let path = if let Some((_, after_scheme)) = decoded.split_once("://") {
+        // Skip scheme and authority so depth tracks path segments only, except when the
+        // authority host itself is `..` (`https://../.env`, `https://..:443/.env`).
+        match after_scheme.split_once(['/', '\\']) {
+            Some((auth, _)) if is_dotdot_host(auth) => return true,
+            Some((_, rest)) => rest,
+            None if is_dotdot_host(after_scheme) => return true,
+            None => "",
+        }
+    } else if let Some((_, rest)) = decoded.split_once(':') {
+        rest
+    } else {
+        decoded.as_str()
+    };
+    let mut depth = 0i32;
+    path.split(['/', '\\'])
         .filter(|part| !matches!(*part, "" | "."))
         .any(|part| {
             depth += if part == ".." { -1 } else { 1 };
-            part == ".." && depth <= 0
+            part == ".." && depth < 0
         })
+}
+
+/// Extracts candidate file paths from `scheme:///...` database URLs in both raw and
+/// percent-decoded forms, stripping query/fragment suffixes before and after decoding.
+pub(super) fn extract_triple_slash_db_paths(value: &str) -> Vec<String> {
+    let trimmed = value.trim();
+    let decoded_val = percent_decode_repeatedly(trimmed);
+    let mut out = Vec::new();
+    for candidate in [trimmed, decoded_val.as_str()] {
+        if let Some((scheme, raw_file)) = candidate.split_once(":///") {
+            let valid_non_http_scheme = !scheme.is_empty()
+                && scheme.as_bytes()[0].is_ascii_alphabetic()
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+                && !scheme.eq_ignore_ascii_case("http")
+                && !scheme.eq_ignore_ascii_case("https");
+            if !valid_non_http_scheme {
+                continue;
+            }
+            let pre = raw_file.split(['?', '#']).next().unwrap_or(raw_file);
+            if !pre.is_empty() && !out.iter().any(|p| p == pre) {
+                out.push(pre.to_string());
+            }
+            let dec_full = percent_decode_repeatedly(pre);
+            let dec = dec_full.split(['?', '#']).next().unwrap_or(&dec_full);
+            if !dec.is_empty() && !out.iter().any(|p| p == dec) {
+                out.push(dec.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Adds the value of a path-like argument to the paths that are checked. `file://` URIs are
@@ -215,13 +270,19 @@ pub(super) fn extract_paths_with_ignored_keys(
             ];
 
             // Every base directory in the call: moat does not know which one the server uses.
+            // Remote URLs in `repo`/`repository` (`git_clone`) are validated individually, not
+            // used as local prefixes for relative destination paths.
             let mut bases: Vec<Option<String>> = map
                 .iter()
                 .filter(|(k, _)| {
                     let kn = norm_key(k);
                     BASE_DIR_KEYS.contains(&kn.as_str())
                 })
-                .filter_map(|(_, v)| v.as_str().map(|base| Some(base.to_string())))
+                .filter_map(|(_, v)| {
+                    v.as_str()
+                        .filter(|base| !is_http_url(base) && !is_remote_url(base))
+                        .map(|base| Some(base.to_string()))
+                })
                 .collect();
             // Every path is joined with every base. A real call has one or two; for a hundred, the
             // `..` below blocks the call instead of making moat slow.
@@ -239,7 +300,10 @@ pub(super) fn extract_paths_with_ignored_keys(
                 let k_norm = norm_key(k);
                 let ignored = ignore_keys.iter().any(|ik| norm_key(ik) == k_norm);
                 let matches_custom = custom_path_keys.iter().any(|ck| norm_key(ck) == k_norm);
+                let is_git_repo_key =
+                    !as_written && ["repo", "repository"].contains(&k_norm.as_str());
                 let is_known_key = matches_custom
+                    || is_git_repo_key
                     || single_keys.iter().any(|sk| *sk == k_norm)
                     || array_keys.iter().any(|ak| *ak == k_norm)
                     || k_norm.starts_with("file")
@@ -247,33 +311,40 @@ pub(super) fn extract_paths_with_ignored_keys(
                 let mut push = |value: &str, url_key: bool| {
                     // `database_url`, `redirect_uri` and `filter_url` can hold any text. Only a
                     // clear path or a `file:` address counts there.
-                    if url_key
-                        && !is_known_key
-                        && !is_evident_path(value, false)
-                        && !value.to_ascii_lowercase().contains("file:")
-                        && !is_protected_system_file(Path::new(value))
-                    {
-                        // The file of a database: `sqlite:///C:/x.db`, `sqlite:////etc/x.db`
-                        if let Some((_, file)) = value.split_once(":///") {
-                            let file = file.split('?').next().unwrap_or(file);
-                            if is_evident_path(file, false) || file.starts_with('/') {
-                                paths.push(file.to_string());
+                    if url_key && !is_known_key {
+                        let decoded_val = percent_decode_repeatedly(value.trim());
+                        let is_clear_path = is_evident_path(value, false)
+                            || is_evident_path(&decoded_val, false)
+                            || value.to_ascii_lowercase().contains("file:")
+                            || decoded_val.to_ascii_lowercase().contains("file:")
+                            || is_protected_system_file(Path::new(value))
+                            || is_protected_system_file(Path::new(&decoded_val));
+                        if !is_clear_path {
+                            // The file of a database: `sqlite:///C:/x.db`, `sqlite:////etc/x.db`
+                            for cand in extract_triple_slash_db_paths(value) {
+                                if is_evident_path(&cand, false)
+                                    || cand.starts_with('/')
+                                    || is_protected_system_file(Path::new(&cand))
+                                {
+                                    paths.push(cand);
+                                }
                             }
+                            return;
                         }
-                        return;
                     }
+                    let treat_as_url = url_key || is_git_repo_key;
                     if BASE_DIR_KEYS.contains(&k_norm.as_str()) || !is_relative_path_text(value) {
-                        push_path_candidate(paths, value, &None, url_key);
+                        push_path_candidate(paths, value, &None, treat_as_url);
                     } else {
                         for base in &bases {
-                            push_path_candidate(paths, value, base, url_key);
+                            push_path_candidate(paths, value, base, treat_as_url);
                         }
                         // `path` of a git tool can also be the repository.
                         if !as_written
                             && ["path", "directory"].contains(&k_norm.as_str())
                             && Path::new(value).is_dir()
                         {
-                            push_path_candidate(paths, value, &None, url_key);
+                            push_path_candidate(paths, value, &None, treat_as_url);
                         }
                     }
                 };
@@ -410,7 +481,18 @@ pub(super) fn extract_evident_paths(
     ignore_keys: &[String],
     is_text: bool,
 ) {
-    visit_evident_paths(val, paths, ignore_keys, is_text, true);
+    visit_evident_paths(val, paths, ignore_keys, is_text, true, true);
+}
+
+/// Like [`extract_evident_paths`], but also inspects command keys (for `prompts/get`, where no
+/// separate command filter runs).
+pub(super) fn extract_evident_paths_all_keys(
+    val: &serde_json::Value,
+    paths: &mut Vec<String>,
+    ignore_keys: &[String],
+    is_text: bool,
+) {
+    visit_evident_paths(val, paths, ignore_keys, is_text, true, false);
 }
 
 /// Names in an object can be paths as well, but not patterns such as `~/*` in a tsconfig.
@@ -424,6 +506,7 @@ fn visit_evident_paths(
     ignore_keys: &[String],
     is_text: bool,
     names_are_checked: bool,
+    skip_command_keys: bool,
 ) {
     match val {
         serde_json::Value::String(s) => {
@@ -441,7 +524,7 @@ fn visit_evident_paths(
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                extract_evident_paths(item, paths, ignore_keys, is_text);
+                visit_evident_paths(item, paths, ignore_keys, is_text, true, skip_command_keys);
             }
         }
         serde_json::Value::Object(map) => {
@@ -457,11 +540,19 @@ fn visit_evident_paths(
                         _ => vec![v],
                     };
                     for value in objects.into_iter().filter(|v| v.is_object()) {
-                        visit_evident_paths(value, paths, ignore_keys, false, false);
+                        visit_evident_paths(
+                            value,
+                            paths,
+                            ignore_keys,
+                            false,
+                            false,
+                            skip_command_keys,
+                        );
                     }
                     continue;
                 }
-                if (is_command_key(&k_norm) || COMMAND_KEYS.contains(&k_norm.as_str()))
+                if skip_command_keys
+                    && (is_command_key(&k_norm) || COMMAND_KEYS.contains(&k_norm.as_str()))
                     && !extract_strings_from_value(v).is_empty()
                     && !v
                         .as_array()
@@ -469,7 +560,14 @@ fn visit_evident_paths(
                 {
                     continue;
                 }
-                extract_evident_paths(v, paths, ignore_keys, TEXT_KEYS.contains(&k_norm.as_str()));
+                visit_evident_paths(
+                    v,
+                    paths,
+                    ignore_keys,
+                    TEXT_KEYS.contains(&k_norm.as_str()),
+                    true,
+                    skip_command_keys,
+                );
             }
         }
         _ => {}
@@ -548,6 +646,13 @@ fn is_evident_path(s: &str, is_text: bool) -> bool {
         let path = Path::new(s);
         return path.is_absolute() && path.is_file();
     }
+    let normalized_prefix = s.replace('\\', "/").to_ascii_lowercase();
+    if FORBIDDEN_NT_PREFIXES
+        .iter()
+        .any(|prefix| normalized_prefix.starts_with(prefix))
+    {
+        return true;
+    }
     if has_drive_prefix(s)
         || s.to_ascii_lowercase().starts_with("file:/")
         || s.starts_with("\\\\")
@@ -566,7 +671,7 @@ fn is_evident_path(s: &str, is_text: bool) -> bool {
 }
 
 /// Arguments that hold plain text, also if the text is JSON (a file to write, a search pattern).
-const PLAIN_TEXT_KEYS: [&str; 22] = [
+const PLAIN_TEXT_KEYS: [&str; 23] = [
     "content",
     "contents",
     "text",
@@ -589,6 +694,7 @@ const PLAIN_TEXT_KEYS: [&str; 22] = [
     "newcontent",
     "oldcontent",
     "thought",
+    "observations",
 ];
 
 /// The official Python SDK turns a string argument that holds a JSON object or list into that
@@ -599,14 +705,16 @@ pub(super) fn decode_json_strings(
     args: Option<&serde_json::Value>,
 ) -> std::result::Result<Option<serde_json::Value>, String> {
     const MAX_JSON_DECODE_DEPTH: usize = 8;
+    const MAX_TOTAL_JSON_DEPTH: usize = 128;
 
     fn decode_value(
         val: &serde_json::Value,
         key_name: &str,
         is_plain_text: bool,
-        depth: usize,
+        decode_depth: usize,
+        total_depth: usize,
     ) -> std::result::Result<Option<serde_json::Value>, String> {
-        if depth > MAX_JSON_DECODE_DEPTH {
+        if decode_depth > MAX_JSON_DECODE_DEPTH || total_depth > MAX_TOTAL_JSON_DEPTH {
             return Err(format!(
                 "The JSON nesting in '{key_name}' exceeded the verification limit"
             ));
@@ -623,7 +731,13 @@ pub(super) fn decode_json_strings(
                         "The JSON text in '{key_name}' has the same key twice"
                     )),
                     Ok(parsed) => {
-                        let nested = decode_value(&parsed, key_name, false, depth + 1)?;
+                        let nested = decode_value(
+                            &parsed,
+                            key_name,
+                            false,
+                            decode_depth + 1,
+                            total_depth + 1,
+                        )?;
                         Ok(Some(nested.unwrap_or(parsed)))
                     }
                     // Other text in brackets, such as `[draft] notes`, `[0-9]` or a CSS selector, is fine.
@@ -648,7 +762,7 @@ pub(super) fn decode_json_strings(
                 let mut changed: Option<serde_json::Map<String, serde_json::Value>> = None;
                 for (k, v) in map {
                     let plain = PLAIN_TEXT_KEYS.contains(&norm_key(k).as_str());
-                    if let Some(new_v) = decode_value(v, k, plain, depth)? {
+                    if let Some(new_v) = decode_value(v, k, plain, decode_depth, total_depth + 1)? {
                         changed.get_or_insert_with(|| map.clone())[k] = new_v;
                     }
                 }
@@ -657,7 +771,9 @@ pub(super) fn decode_json_strings(
             serde_json::Value::Array(items) => {
                 let mut changed: Option<Vec<serde_json::Value>> = None;
                 for (idx, item) in items.iter().enumerate() {
-                    if let Some(new_item) = decode_value(item, key_name, is_plain_text, depth)? {
+                    if let Some(new_item) =
+                        decode_value(item, key_name, is_plain_text, decode_depth, total_depth + 1)?
+                    {
                         changed.get_or_insert_with(|| items.clone())[idx] = new_item;
                     }
                 }
@@ -670,7 +786,7 @@ pub(super) fn decode_json_strings(
     let Some(args) = args.filter(|a| a.is_object()) else {
         return Ok(None);
     };
-    decode_value(args, "arguments", false, 0)
+    decode_value(args, "arguments", false, 0, 0)
 }
 
 pub fn extract_all_path_arguments(call: &ToolCallParams, custom_keys: &[String]) -> Vec<String> {

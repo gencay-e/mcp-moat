@@ -319,6 +319,7 @@ impl DirectConsole {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::Console::{ReadConsoleInputW, INPUT_RECORD, KEY_EVENT};
         let mut line = String::new();
+        let mut truncated = false;
         loop {
             Self::wait_for_terminal_input(terminal, cancel)?;
             let mut count = 0;
@@ -339,14 +340,36 @@ impl DirectConsole {
                 event.uChar.UnicodeChar
             };
             match char::from_u32(u32::from(key)) {
+                Some('\u{3}') => {
+                    self.write_str("^C\r\n")?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Approval interrupted by Ctrl+C",
+                    ));
+                }
+                Some('\u{4}' | '\u{1a}') if line.is_empty() && !truncated => {
+                    self.write_str("\r\n")?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "TTY input closed (EOF)",
+                    ));
+                }
                 Some('\r' | '\n') => {
                     self.write_str("\r\n")?;
-                    return Ok(line);
+                    return Ok(if truncated {
+                        "<truncated>".to_string()
+                    } else {
+                        line
+                    });
                 }
                 Some('\u{8}') if line.pop().is_some() => self.write_str("\u{8} \u{8}")?,
-                Some(c) if !c.is_control() && line.len() < limit => {
-                    line.push(c);
-                    self.write_str(c.encode_utf8(&mut [0; 4]))?;
+                Some(c) if !c.is_control() => {
+                    if !truncated && line.len() + c.len_utf8() <= limit {
+                        line.push(c);
+                        self.write_str(c.encode_utf8(&mut [0; 4]))?;
+                    } else {
+                        truncated = true;
+                    }
                 }
                 _ => {}
             }
@@ -407,13 +430,66 @@ impl DirectConsole {
             let line = self.read_console_line(&terminal, MAX_PROMPT_LINE, cancel)?;
             return Ok(line.trim().to_lowercase());
         }
-        let mut line = Vec::new();
-        if let Some(r) = &mut self.reader {
-            // In a terminal without line mode (a full-screen client), Enter sends `\r`.
-            let ends_at_return = self.terminal.is_some();
-            if let Some(terminal) = &self.terminal {
-                Self::wait_for_terminal_input(terminal, cancel)?;
+        #[cfg(not(windows))]
+        if let Some(mut terminal) = self.terminal.as_ref().map(File::try_clone).transpose()? {
+            // Read one byte directly from the terminal after each poll so cancellation stays
+            // responsive after partial input in raw/cbreak mode.
+            let mut line = Vec::new();
+            let mut truncated = false;
+            loop {
+                Self::wait_for_terminal_input(&terminal, cancel)?;
+                let mut byte = [0u8; 1];
+                match io::Read::read(&mut terminal, &mut byte) {
+                    Ok(0) => {
+                        if line.is_empty() && !truncated {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "TTY input closed (EOF)",
+                            ));
+                        }
+                        break;
+                    }
+                    Ok(_) => {
+                        let b = byte[0];
+                        match b {
+                            0x03 => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "Approval interrupted by Ctrl+C",
+                                ));
+                            }
+                            0x04 if line.is_empty() && !truncated => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "TTY input closed (EOF)",
+                                ));
+                            }
+                            0x08 | 0x7f => {
+                                line.pop();
+                            }
+                            b'\n' | b'\r' => {
+                                break;
+                            }
+                            _ if !truncated && line.len() < MAX_PROMPT_LINE => {
+                                line.push(b);
+                            }
+                            _ => {
+                                truncated = true;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
             }
+            if truncated {
+                return Ok("<truncated>".to_string());
+            }
+            return Ok(String::from_utf8_lossy(&line).trim().to_lowercase());
+        }
+        let mut line = Vec::new();
+        let mut truncated = false;
+        if let Some(r) = &mut self.reader {
             for byte in io::Read::bytes(&mut *r) {
                 if cancel.load(Ordering::Acquire) {
                     return Err(io::Error::new(
@@ -422,19 +498,25 @@ impl DirectConsole {
                     ));
                 }
                 let b = byte?;
-                if line.len() < MAX_PROMPT_LINE {
+                if b == b'\n' {
                     line.push(b);
-                }
-                if b == b'\n' || (ends_at_return && b == b'\r') {
                     break;
                 }
+                if !truncated && line.len() < MAX_PROMPT_LINE {
+                    line.push(b);
+                } else {
+                    truncated = true;
+                }
             }
-            if line.is_empty() {
+            if line.is_empty() && !truncated {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "TTY input closed (EOF)",
                 ));
             }
+        }
+        if truncated {
+            return Ok("<truncated>".to_string());
         }
         Ok(String::from_utf8_lossy(&line).trim().to_lowercase())
     }
@@ -885,5 +967,16 @@ mod tests {
         let root_summary = "Attempted modification or deletion of allowed root directory: .";
         assert!(!cache.is_allowed("delete_directory", Some(root_summary)));
         assert!(!cache.is_action_allowed(root_summary));
+    }
+
+    #[test]
+    fn oversized_prompt_input_never_approves_on_prefix() {
+        for prefix in ['y', 'a'] {
+            let input = format!("{prefix}{}x\nn\n", " ".repeat(4095));
+            let mut console =
+                DirectConsole::with_io(io::Cursor::new(input.into_bytes()), Vec::new());
+            let decision = console.ask_approval_detailed("test", None).unwrap();
+            assert_eq!(decision, ApprovalDecision::Deny, "prefix={prefix}");
+        }
     }
 }

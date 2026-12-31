@@ -611,7 +611,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-moat"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-moat-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "aho-corasick",
  "hmac",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-moat-proxy"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-moat-tty"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "libc",
  "similar",

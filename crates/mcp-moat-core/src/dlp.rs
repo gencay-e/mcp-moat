@@ -11,6 +11,8 @@ const PLACEHOLDER: &str = "[MCP-MOAT-REDACTED-SECRET]";
 pub struct DlpEngine {
     patterns: Vec<Regex>,
     keywords: AhoCorasick,
+    /// `\u0067`, with more backslashes if it was escaped again. Not for a backslash itself.
+    escapes: Regex,
     /// Masks long Base64 runs with mixed character classes. Off by default: it also matches
     /// image and audio data, lockfile hashes, long identifiers and public keys.
     base64_heuristic: bool,
@@ -22,69 +24,75 @@ impl DlpEngine {
             // Private Keys (PKCS#1, PKCS#8, OpenSSH, PGP, etc.) - non-capturing group
             Regex::new(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----").unwrap(),
             // Only the beginning (`head`): the marker, headers such as `Proc-Type:` and Base64 lines
-            Regex::new(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----(?:\s|\\n)+(?:[A-Za-z-]+: [^\n]*?(?:\s|\\n)+)*(?:[A-Za-z0-9+/=]{16,}(?:(?:\s|\\n)+|\z))+(?:[A-Za-z0-9+/=]+\z)?").unwrap(),
+            Regex::new(r#"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----(?:\s|\\r\\n|\\n)+(?:[A-Za-z-]+: [^\n]*?(?:\s|\\r\\n|\\n)+)*(?:[A-Za-z0-9+/=]{16,}(?:(?:\s|\\r\\n|\\n)+|\.\.\.|['"]|\z))+(?:[A-Za-z0-9+/=]+\z)?"#).unwrap(),
             // Only the end (`tail`)
-            Regex::new(r"(?:[A-Za-z0-9+/=]{16,}(?:\s|\\n)+)*[A-Za-z0-9+/=]+(?:\s|\\n)+-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----").unwrap(),
+            Regex::new(r"(?:[A-Za-z0-9+/=]{16,}(?:\s|\\r\\n|\\n)+)*[A-Za-z0-9+/=]+(?:\s|\\r\\n|\\n)+-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----").unwrap(),
             // AWS Access Key ID, including temporary session credentials (ASIA...)
             Regex::new(r"(?:\b|\\[nrt])(AKIA|ABIA|ACCA|ASIA)[0-9A-Z]{16}\b").unwrap(),
             // GitHub Personal Access Token
-            Regex::new(r"(?:\b|\\[nrt])ghp_[0-9a-zA-Z]{36}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])ghp_[0-9a-zA-Z]{36,}\b").unwrap(),
             Regex::new(r"(?:\b|\\[nrt])github_pat_[0-9a-zA-Z_]{70,95}\b").unwrap(),
             // OpenAI project, service-account and admin keys
-            Regex::new(r"(?:\b|\\[nrt])sk-proj-[A-Za-z0-9_-]{20,}\b").unwrap(),
-            Regex::new(r"(?:\b|\\[nrt])sk-svcacct-[A-Za-z0-9_-]{20,}\b").unwrap(),
-            Regex::new(r"(?:\b|\\[nrt])sk-admin-[A-Za-z0-9_-]{20,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])sk-proj-[A-Za-z0-9_-]{20,}").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])sk-svcacct-[A-Za-z0-9_-]{20,}").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])sk-admin-[A-Za-z0-9_-]{20,}").unwrap(),
             // DeepSeek API keys (sk- followed by 32 hex characters)
             Regex::new(r"(?:\b|\\[nrt])sk-[0-9a-f]{32}\b").unwrap(),
             // Perplexity API keys (pplx-...)
             Regex::new(r"(?:\b|\\[nrt])pplx-[A-Za-z0-9]{20,}\b").unwrap(),
             // Voyage AI keys: standalone (pa-...) and Atlas (al-, al-eu-, al-us-...)
-            Regex::new(r"(?:\b|\\[nrt])pa-[A-Za-z0-9_-]{40,}\b").unwrap(),
-            Regex::new(r"(?:\b|\\[nrt])al-[A-Za-z0-9_-]{40,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])pa-[A-Za-z0-9_-]{40,}").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])al-[A-Za-z0-9_-]{40,}").unwrap(),
             // Cohere tokens (co_...)
             Regex::new(r"(?:\b|\\[nrt])co_[A-Za-z0-9]{40,}\b").unwrap(),
             // Generic Secret keys (e.g. OpenAI sk-..., Anthropic sk-ant-..., Moonshot/Qwen sk-...)
-            Regex::new(r"(?:\b|\\[nrt])sk-[a-zA-Z0-9_-]{20,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])sk-[a-zA-Z0-9_-]{20,}").unwrap(),
             // Stripe API Keys (sk_live_..., rk_live_..., sk_test_..., rk_test_...)
             Regex::new(r"(?:\b|\\[nrt])(sk|rk)_(live|test)_[0-9a-zA-Z]{24,}\b").unwrap(),
             // GitHub OAuth and User Tokens (gho_..., ghu_..., ghs_..., ghr_...)
-            Regex::new(r"(?:\b|\\[nrt])(gho|ghu|ghs|ghr)_[0-9a-zA-Z]{36}\b").unwrap(),
-            Regex::new(r"(?:\b|\\[nrt])xox[baprs]-[0-9a-zA-Z-]{24,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])(gho|ghu|ghs|ghr)_[0-9a-zA-Z]{36,}\b").unwrap(),
+            // Stateless GitHub App installation tokens (ghs_<app id>_<JWT>)
+            Regex::new(r"(?:\b|\\[nrt])ghs_[0-9]+_[0-9a-zA-Z_-]{3,}(?:\.[0-9a-zA-Z_-]{10,}){2}").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])xox[abceprs]-[0-9a-zA-Z-]{24,}").unwrap(),
+            // Slack session cookie, URL-encoded or not
+            Regex::new(r"(?:\b|\\[nrt])xoxd-(?:[0-9a-zA-Z%+/=_-]|\\/){24,}").unwrap(),
             // Google AI / Cloud API Keys (AIza...)
-            Regex::new(r"(?:\b|\\[nrt])AIza[0-9a-zA-Z_-]{30,40}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])AIza[0-9a-zA-Z_-]{30,}").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])(?P<mixed>AQ\.[0-9a-zA-Z_-]{30,})").unwrap(),
             // Groq API keys (gsk_...)
             Regex::new(r"(?:\b|\\[nrt])gsk_[0-9a-zA-Z]{20,}\b").unwrap(),
             // Hugging Face Tokens (hf_...)
             Regex::new(r"(?:\b|\\[nrt])hf_[0-9a-zA-Z]{34}\b").unwrap(),
-            // GitLab Personal Access Tokens (glpat-...)
-            Regex::new(r"(?:\b|\\[nrt])glpat-[0-9a-zA-Z_-]{20,}\b").unwrap(),
+            // GitLab tokens; routable ones end with parts such as `.01.0z1abcdef`
+            Regex::new(r"(?:\b|\\[nrt])gl(?:pat|dt|rt|rtr|oas|ptt|cbt|jsrt|ft|imt|agent|wt|soat|ffct|hcat)-[0-9a-zA-Z_-]{20,}(?:\.[0-9a-zA-Z]{2,}){0,2}").unwrap(),
             // NPM Access Tokens (npm_...)
             Regex::new(r"(?:\b|\\[nrt])npm_[0-9a-zA-Z]{32,36}\b").unwrap(),
             // PyPI and TestPyPI API Tokens (pypi-...)
-            Regex::new(r"(?:\b|\\[nrt])pypi-AgE[IN][0-9a-zA-Z-_]{50,}\b").unwrap(),
-            // GitLab deploy, runner, OAuth, and project tokens
-            Regex::new(r"(?:\b|\\[nrt])(?:gldt|glrt|gloas|glptt)-[0-9a-zA-Z_-]{20,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])pypi-AgE[IN][0-9a-zA-Z-_]{50,}").unwrap(),
             // Stripe webhook secrets, GCP OAuth tokens, Slack app tokens & webhooks
-            Regex::new(r"(?:\b|\\[nrt])whsec_[A-Za-z0-9]{24,}\b").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])whsec_(?:[A-Za-z0-9+/]|\\/){24,}={0,2}").unwrap(),
             Regex::new(r"(?:\b|\\[nrt])ya29\.[A-Za-z0-9_-]{20,}").unwrap(),
-            Regex::new(r"(?:\b|\\[nrt])xapp-[0-9A-Za-z-]{24,}\b").unwrap(),
-            Regex::new(r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+").unwrap(),
+            Regex::new(r"(?:\b|\\[nrt])xapp-[0-9A-Za-z-]{24,}").unwrap(),
+            Regex::new(r"https:(?:/|\\/){2}hooks\.slack\.com(?:/|\\/)(?:services|workflows|triggers)(?:(?:/|\\/)[A-Za-z0-9_-]+){3,}").unwrap(),
             // Azure Storage AccountKey
-            Regex::new(r#"(?i)(?:\b|\\[nrt])AccountKey=(?P<val>[A-Za-z0-9+/=]{40,})(?:\\*['"]|\\[nrt]|[\s,;&)}\]]|\z)"#).unwrap(),
-            // Bearer tokens, also with Base64 `+/=`
-            Regex::new(r#"(?i)(?:\b|\\[nrt])Bearer\s+(?P<val>[a-zA-Z0-9_\-\.+/=]{25,})"#).unwrap(),
+            Regex::new(r#"(?i)(?:\b|\\[nrt])AccountKey=(?P<val>(?:[A-Za-z0-9+/=]|\\/){40,})(?:\\*['"]|\\[nrt]|[\s,;&)}\]]|\z)"#).unwrap(),
+            // Bearer tokens, also with Base64 `+/=` and JSON-escaped `\/`
+            Regex::new(r#"(?i)(?:\b|\\[nrt])Bearer\s+(?P<val>(?:[a-zA-Z0-9_\-\.+/=]|\\/){25,})"#).unwrap(),
             Regex::new(r#"(?i)authorization(?:\\*['"])?[ \t]*[:=,]?[ \t]*(?:\\*['"`])?Basic[ \t]+(?P<basic>)(?P<val>[A-Za-z0-9+/=]{8,})(?:\\*['"]|\\[nrt]|[\s,;&)}\]]|\z)"#).unwrap(),
             // `.npmrc`: `//registry/:_authToken=...`. Only with `/:`, `_auth = ...` is ordinary code.
-            Regex::new(r#"/:_(?:authToken|auth|password)[ \t]*=[ \t]*(?:\\*['"])?(?P<val>[A-Za-z0-9+/=_.~-]{8,})(?:\\*['"]|\\[nrt]|[\s,;&)}\]]|\z)"#).unwrap(),
-            // Generic Password/Secret assignments in env style with named capture groups. `keep`
-            // finds paging tokens first, without their value, so that the scan goes on there.
-            Regex::new(
-                r#"(?i)(?P<esc>\b|\\[nrt])(?:(?P<keep>(?:progress|(?:(?:next|prev|previous)[_-]?)?page|next|(?:next[_-]?)?(?:continuation|sync))[_-]?token['"]?\s*[:=])|(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|pass[_-]?word|passwd)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>['"]?\]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<vq>['"]?)(?P<val>[^\s'"]{8,})(?P<vq2>['"]?))"#,
-            ).unwrap(),
-            // The same inside a string that is escaped once more, such as code in a notebook file or
+            Regex::new(r#"(?:\\?/:)_(?:authToken|auth|password)[ \t]*=[ \t]*(?:\\*['"])?(?P<val>(?:[A-Za-z0-9+/=_.~-]|\\/){8,})(?:\\*['"]|\\[nrt]|[\s,;&)}\]]|\z)"#).unwrap(),
+            // Inside a string that is escaped once more, such as code in a notebook file or
             // in a JSON text: `password = \"...\"`
             Regex::new(
-                r#"(?i)(?P<esc>\b|\\[nrt])(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|pass[_-]?word|passwd)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>(?:\\*['"])?\]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<vq>\\+["'])(?P<val>[^\s'"\\]{8,})(?P<vq2>(?:\\+["'])?)"#,
+                r#"(?i)(?P<esc>\b|\\[nrt])(?:(?P<keep>(?:progress|(?:(?:next|prev|previous)[_-]?)?page|next|(?:next[_-]?)?(?:continuation|sync))[_-]?token(?:\\*['"])?\s*[:=])|(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|pass[_-]?word|passwd)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>(?:\\*['"])?\]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<vq>\\+["'])(?P<val>(?:\\/|[^\s'"\\]){8,})(?P<vq2>(?:\\+["'])?))"#,
+            ).unwrap(),
+            // Generic Password/Secret assignments with quotes (`"..."` / `'...'`), allowing escaped chars inside.
+            Regex::new(
+                r#"(?i)(?P<esc>\b|\\[nrt])(?:(?P<keep>(?:progress|(?:(?:next|prev|previous)[_-]?)?page|next|(?:next[_-]?)?(?:continuation|sync))[_-]?token['"]?\s*[:=])|(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|pass[_-]?word|passwd)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>['"]?\]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<vq>['"])(?P<val>(?:\\[^\s]|[^\s'"\\]){8,})(?P<vq2>['"]?))"#,
+            ).unwrap(),
+            // Unquoted generic Password/Secret assignments in env/config style.
+            Regex::new(
+                r#"(?i)(?P<esc>\b|\\[nrt])(?:(?P<keep>(?:progress|(?:(?:next|prev|previous)[_-]?)?page|next|(?:next[_-]?)?(?:continuation|sync))[_-]?token['"]?\s*[:=])|(?P<key>(?:[a-z0-9]+[_-])*(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|session[_-]?token|pass[_-]?word|passwd)|(?:[a-z0-9]+[_-])+(?:secret|token))(?P<kq>['"]?\]?)(?P<ws1>\s*)(?P<sep>[:=])(?P<ws2>\s*)(?P<val>(?:\\[^"'nrt\s]|[^\s'"\\]){8,}))"#,
             ).unwrap(),
             // `SMTP_PASS=...`, `DB_PWD=...`; upper case only, `render_pass` is ordinary code
             Regex::new(r#"(?:\b|\\[nrt])(?P<env>[A-Z0-9_]*_(?:PASS|PWD))=['"]?(?P<val>[^\s'"/][^\s'"]{5,})"#).unwrap(),
@@ -93,7 +101,7 @@ impl DlpEngine {
             Regex::new(r#"(?:\b|\\[nrt])(?P<env>PGPASSWORD)=(?:\\*['"])?(?P<val>[^\s'"\\,;&)}\]]{6,})(?:\\*['"]|\\[nrt]|[\s,;&)}\]]|\z)"#).unwrap(),
             Regex::new(r#"(?:\b|\\[nrt])(?P<bare>TOKEN|SECRET)=(?:\\*['"])?(?P<val>[A-Za-z0-9+/=_.~!@#^*-]{6,})(?:\\*['"]|\\[nrt]|[\s,;&)}\]]|\z)"#).unwrap(),
             // Password in a connection string: scheme://user:password@host
-            Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s:/@'"]*:(?P<val>[^\s/@'"]{3,})@"#).unwrap(),
+            Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*:(?:/|\\/){2}[^\s:/\\@'"]*:(?P<val>(?:\\/|[^\s/@'"\\]|\\[^nrt\s]){3,})@"#).unwrap(),
             // Mistral API keys: 32 alphanumeric characters without a prefix, gated by "mistral" context
             Regex::new(r"(?i)\bmistral[a-z0-9_.\-]{0,40}\b[^\n]{0,80}?(?P<val>\b[A-Za-z0-9]{32}\b)").unwrap(),
             // Cohere tokens without the co_ prefix: 40 alphanumerics, gated by "cohere" context
@@ -101,7 +109,7 @@ impl DlpEngine {
             // AWS secret access keys (40 chars), gated by "aws" or "secret" context so that the
             // check also works without the Base64 heuristic. The value stands alone after a
             // separator: `aws` also occurs by chance inside the Base64 text of an image, and in paths.
-            Regex::new(r#"(?i)\b(?:(?P<aws>aws)|secret)[a-z0-9_.\-]{0,40}\b[^\n]{0,40}?[\s:="'`,;|(\[{<>*#“”„‘’«»：＝→](?P<val>[A-Za-z0-9/+]{40})(?:[^A-Za-z0-9/+]|\z)"#).unwrap(),
+            Regex::new(r#"(?i)\b(?:(?P<aws>aws)|secret)[a-z0-9_.\-]{0,40}\b[^\n]{0,40}?[\s:="'`,;|(\[{<>*#“”„‘’«»：＝→](?P<val>(?:[A-Za-z0-9/+]|\\/){40})(?:[^A-Za-z0-9/+\\]|\\[^/]|\z)"#).unwrap(),
             // Base64-encoded secrets (standard alphabet), validated by character-class heuristic
             Regex::new(r"(?P<pre>^|[^A-Za-z0-9+/])(?P<b64>[A-Za-z0-9+/]{40,}={0,2})").unwrap(),
             // Base64url-encoded secrets (URL-safe alphabet), validated by character-class heuristic
@@ -138,11 +146,22 @@ impl DlpEngine {
             "AIza",
             "hf_",
             "gsk_",
+            "AQ.",
             "glpat-",
             "gldt-",
             "glrt-",
+            "glrtr-",
             "gloas-",
             "glptt-",
+            "glcbt-",
+            "gljsrt-",
+            "glft-",
+            "glimt-",
+            "glagent-",
+            "glwt-",
+            "glsoat-",
+            "glffct-",
+            "glhcat-",
             "npm_",
             "pypi-",
             "whsec_",
@@ -155,6 +174,9 @@ impl DlpEngine {
             "xoxb-",
             "xoxp-",
             "xoxa-",
+            "xoxc-",
+            "xoxd-",
+            "xoxe-",
             "xoxr-",
             "xoxs-",
             "password",
@@ -189,6 +211,7 @@ impl DlpEngine {
             "_pwd",
             "-pwd",
             "://",
+            ":\\/\\/",
         ];
 
         let keywords = AhoCorasick::builder()
@@ -199,6 +222,7 @@ impl DlpEngine {
         Self {
             patterns,
             keywords,
+            escapes: Regex::new(r"\\+u00(0[9aAdD]|[2-46-7][0-9a-fA-F]|5[0-9abdefABDEF])").unwrap(),
             base64_heuristic: false,
         }
     }
@@ -264,6 +288,46 @@ impl DlpEngine {
 
     /// Redacts sensitive matches in a raw text string without breaking formatting
     pub fn sanitize_text(&self, text: &str) -> (String, usize) {
+        // A text, such as the content of a JSON file, can hold a secret with `\u` escapes. Blanks
+        // and quotes end a password, so the first time they stay escaped.
+        let ends_a_value = |b: u8| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'');
+        let (first, a) = self.sanitize_escaped(text, |b| !ends_a_value(b));
+        let (second, b) = self.sanitize_escaped(&first, |_| true);
+        let (sanitized, c) = self.sanitize_written(&second, None);
+        (sanitized, a + b + c)
+    }
+
+    /// Decodes the escapes that `wanted` names to find secrets, and replaces exactly these in the
+    /// text. The other escapes stay as they are.
+    fn sanitize_escaped(&self, text: &str, wanted: impl Fn(u8) -> bool) -> (String, usize) {
+        let (mut decoded, mut written) = (String::new(), Written::default());
+        let mut copied = 0;
+        for caps in self.escapes.captures_iter(text) {
+            let whole = caps.get(0).expect("group 0 is the match");
+            let Some(byte) = u8::from_str_radix(&caps[1], 16).ok().filter(|b| wanted(*b)) else {
+                continue;
+            };
+            decoded.push_str(&text[copied..whole.start()]);
+            written.at.extend(offsets(copied..whole.start() + 1));
+            decoded.push(char::from(byte));
+            copied = whole.end();
+        }
+        if copied == 0 {
+            return (text.to_string(), 0);
+        }
+        decoded.push_str(&text[copied..]);
+        if !self.contains_potential_secret(&decoded) {
+            return (text.to_string(), 0);
+        }
+        written.at.extend(offsets(copied..text.len() + 1));
+        written.text = text.to_string();
+        let count = self.sanitize_written(&decoded, Some(&mut written)).1;
+        (written.text, count)
+    }
+
+    /// [`Self::sanitize_text`] for the text exactly as it is written. `written` is the same text
+    /// with its escapes and gets the same replacements.
+    fn sanitize_written(&self, text: &str, mut written: Option<&mut Written>) -> (String, usize) {
         if !self.contains_potential_secret(text) {
             return (text.to_string(), 0);
         }
@@ -272,97 +336,110 @@ impl DlpEngine {
         let mut redaction_count = 0;
 
         for pattern in &self.patterns {
-            let replaced = replace_up_to_value(pattern, &sanitized, |caps: &regex::Captures| {
-                if caps.name("keep").is_some() {
-                    return caps[0].to_string();
-                }
-                if caps.name("val").is_some_and(|val| is_masked(val.as_str())) {
-                    return caps[0].to_string();
-                }
-                if let (Some(key), Some(sep)) = (caps.name("key"), caps.name("sep")) {
-                    // `password: Optional[str]` and `api_key = os.environ[...]` are code, not secrets.
-                    // Without quotes, `if password:` or a YAML key do not mean the next line, and
-                    // `os.environ["API_TOKEN"] = read_token()` is code.
-                    let next_line = sep.as_str() == ":" && caps["ws2"].contains('\n');
-                    let is_index = caps["kq"].ends_with(']');
-                    if caps
-                        .name("vq")
-                        .is_none_or(|quote| quote.as_str().is_empty())
-                        && (next_line || is_index || is_code_expression(key.as_str(), &caps["val"]))
-                    {
+            if !self.base64_heuristic && pattern.capture_names().flatten().any(|n| n == "b64") {
+                continue;
+            }
+            let replaced = replace_up_to_value(
+                pattern,
+                &sanitized,
+                written.as_deref_mut(),
+                |caps: &regex::Captures| {
+                    if caps.name("keep").is_some() {
                         return caps[0].to_string();
                     }
-                    // Keep the name, quotes and spacing, so that `"KEY": "value"` stays readable.
-                    redaction_count += 1;
-                    let part = |name: &str| caps.name(name).map_or("", |m| m.as_str());
-                    format!(
-                        "{}{}{}{}{}{}{}[MCP-MOAT-REDACTED-SECRET]{}",
-                        part("esc"),
-                        key.as_str(),
-                        part("kq"),
-                        part("ws1"),
-                        sep.as_str(),
-                        part("ws2"),
-                        part("vq"),
-                        part("vq2"),
-                    )
-                } else if let Some(b64) = caps.name("b64") {
-                    if self.base64_heuristic && Self::is_likely_base64_secret(b64.as_str()) {
+                    if caps.name("val").is_some_and(|val| is_masked(val.as_str())) {
+                        return caps[0].to_string();
+                    }
+                    if let (Some(key), Some(sep)) = (caps.name("key"), caps.name("sep")) {
+                        // `password: Optional[str]` and `api_key = os.environ[...]` are code, not secrets.
+                        // Without quotes, `if password:` or a YAML key do not mean the next line, and
+                        // `os.environ["API_TOKEN"] = read_token()` is code.
+                        let next_line = sep.as_str() == ":" && caps["ws2"].contains('\n');
+                        let is_index = caps["kq"].ends_with(']');
+                        if caps
+                            .name("vq")
+                            .is_none_or(|quote| quote.as_str().is_empty())
+                            && (next_line
+                                || is_index
+                                || is_code_expression(key.as_str(), &caps["val"]))
+                        {
+                            return caps[0].to_string();
+                        }
+                        // Keep the name, quotes and spacing, so that `"KEY": "value"` stays readable.
                         redaction_count += 1;
+                        let part = |name: &str| caps.name(name).map_or("", |m| m.as_str());
                         format!(
-                            "{}[MCP-MOAT-REDACTED-SECRET]",
-                            caps.name("pre").map_or("", |m| m.as_str())
+                            "{}{}{}{}{}{}{}[MCP-MOAT-REDACTED-SECRET]{}",
+                            part("esc"),
+                            key.as_str(),
+                            part("kq"),
+                            part("ws1"),
+                            sep.as_str(),
+                            part("ws2"),
+                            part("vq"),
+                            part("vq2"),
                         )
+                    } else if let Some(b64) = caps.name("b64") {
+                        if self.base64_heuristic && Self::is_likely_base64_secret(b64.as_str()) {
+                            redaction_count += 1;
+                            format!(
+                                "{}[MCP-MOAT-REDACTED-SECRET]",
+                                caps.name("pre").map_or("", |m| m.as_str())
+                            )
+                        } else {
+                            caps.get(0).map_or("", |m| m.as_str()).to_string()
+                        }
+                    } else if let Some(val) = caps.name("val") {
+                        // `{password}` in a format string or `${DB_PASS}` in a shell script
+                        let is_code = match caps.name("env") {
+                            Some(name) => is_code_expression(name.as_str(), val.as_str()),
+                            None => is_placeholder(val.as_str()),
+                        };
+                        // A git commit next to `aws`, such as a pinned version, is no key.
+                        let is_commit = caps.name("aws").is_some()
+                            && val.as_str().bytes().all(|b| b.is_ascii_hexdigit())
+                            && !caps[0].to_ascii_lowercase().contains("secret");
+                        // `Authorization: Basic authentication` is text.
+                        let is_word = caps.name("basic").is_some()
+                            && val.as_str()[1..].bytes().all(|b| b.is_ascii_lowercase());
+                        // `TOKEN=your_token` and `SECRET=settings.secret` are labels, not secrets,
+                        // unless they look like a long mixed-case alpha secret (`CorrectHorse...`).
+                        let v = val.as_str();
+                        let is_mixed_alpha_secret = v.len() >= 16
+                            && !v.contains(['.', '_'])
+                            && v.bytes().any(|b| b.is_ascii_uppercase())
+                            && v.bytes().any(|b| b.is_ascii_lowercase())
+                            && v.bytes().all(|b| b.is_ascii_alphabetic());
+                        let is_label = caps.name("bare").is_some()
+                            && !v.bytes().any(|b| b.is_ascii_digit())
+                            && !is_mixed_alpha_secret;
+                        if is_code || is_commit || is_word || is_label {
+                            return caps[0].to_string();
+                        }
+                        // Context-gated patterns (e.g. Mistral) only replace the value span.
+                        redaction_count += 1;
+                        let whole = caps.get(0).unwrap();
+                        let start = val.start() - whole.start();
+                        let end = val.end() - whole.start();
+                        let text = whole.as_str();
+                        format!(
+                            "{}[MCP-MOAT-REDACTED-SECRET]{}",
+                            &text[..start],
+                            &text[end..]
+                        )
+                    } else if caps
+                        .name("mixed")
+                        .is_some_and(|key| !is_mixed(&key.as_str()[3..]))
+                        || (caps[0].contains('-')
+                            && (is_slug(&caps[0]) || is_benign_al_slug(&caps[0])))
+                    {
+                        caps[0].to_string()
                     } else {
-                        caps.get(0).map_or("", |m| m.as_str()).to_string()
+                        redaction_count += 1;
+                        "[MCP-MOAT-REDACTED-SECRET]".to_string()
                     }
-                } else if let Some(val) = caps.name("val") {
-                    // `{password}` in a format string or `${DB_PASS}` in a shell script
-                    let is_code = match caps.name("env") {
-                        Some(name) => is_code_expression(name.as_str(), val.as_str()),
-                        None => is_placeholder(val.as_str()),
-                    };
-                    // A git commit next to `aws`, such as a pinned version, is no key.
-                    let is_commit = caps.name("aws").is_some()
-                        && val.as_str().bytes().all(|b| b.is_ascii_hexdigit())
-                        && !caps[0].to_ascii_lowercase().contains("secret");
-                    // `Authorization: Basic authentication` is text.
-                    let is_word = caps.name("basic").is_some()
-                        && val.as_str()[1..].bytes().all(|b| b.is_ascii_lowercase());
-                    // `TOKEN=your_token` and `SECRET=settings.secret` are labels, not secrets,
-                    // unless they look like a long mixed-case alpha secret (`CorrectHorse...`).
-                    let v = val.as_str();
-                    let is_mixed_alpha_secret = v.len() >= 16
-                        && !v.contains(['.', '_'])
-                        && v.bytes().any(|b| b.is_ascii_uppercase())
-                        && v.bytes().any(|b| b.is_ascii_lowercase())
-                        && v.bytes().all(|b| b.is_ascii_alphabetic());
-                    let is_label = caps.name("bare").is_some()
-                        && !v.bytes().any(|b| b.is_ascii_digit())
-                        && !is_mixed_alpha_secret;
-                    if is_code || is_commit || is_word || is_label {
-                        return caps[0].to_string();
-                    }
-                    // Context-gated patterns (e.g. Mistral) only replace the value span.
-                    redaction_count += 1;
-                    let whole = caps.get(0).unwrap();
-                    let start = val.start() - whole.start();
-                    let end = val.end() - whole.start();
-                    let text = whole.as_str();
-                    format!(
-                        "{}[MCP-MOAT-REDACTED-SECRET]{}",
-                        &text[..start],
-                        &text[end..]
-                    )
-                } else if caps[0].contains('-')
-                    && (is_slug(&caps[0]) || is_benign_al_slug(&caps[0]))
-                {
-                    caps[0].to_string()
-                } else {
-                    redaction_count += 1;
-                    "[MCP-MOAT-REDACTED-SECRET]".to_string()
-                }
-            });
+                },
+            );
             if let std::borrow::Cow::Owned(s) = replaced {
                 sanitized = s;
             }
@@ -440,30 +517,25 @@ impl DlpEngine {
                         || k_norm.starts_with("credential");
 
                     // The value of a correlation id still goes through the pattern checks below.
+                    let is_explicit_secret_tokens = k_norm == "tokens"
+                        || [
+                            "authtokens",
+                            "accesstokens",
+                            "sessiontokens",
+                            "apitokens",
+                            "refreshtokens",
+                            "bearertokens",
+                            "secrettokens",
+                        ]
+                        .iter()
+                        .any(|s| k_norm.ends_with(s));
                     let is_count = k_norm.ends_with("tokens")
+                        && !is_explicit_secret_tokens
                         && v.as_str().is_some_and(|s| {
                             s.len() <= 12 && s.bytes().all(|b| b.is_ascii_digit())
                         });
                     if is_secret_key && !is_correlation_id(&k_norm) && !is_count {
-                        match v {
-                            Value::String(s) => {
-                                if !s.is_empty() && s != "[MCP-MOAT-REDACTED-SECRET]" {
-                                    *s = "[MCP-MOAT-REDACTED-SECRET]".to_string();
-                                    total += 1;
-                                }
-                            }
-                            Value::Array(arr) => {
-                                for item in arr.iter_mut() {
-                                    if let Value::String(s) = item {
-                                        if !s.is_empty() && s != "[MCP-MOAT-REDACTED-SECRET]" {
-                                            *s = "[MCP-MOAT-REDACTED-SECRET]".to_string();
-                                            total += 1;
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
+                        total += redact_secret_strings(v);
                     }
 
                     total += self.sanitize_json_value(v);
@@ -504,12 +576,19 @@ impl DlpEngine {
             return (line.to_string(), 0);
         }
 
+        let has_dups = crate::protocol::has_duplicate_json_keys(line);
         if let Ok(mut val) = serde_json::from_str::<Value>(line) {
             let count = self.sanitize_json_value(&mut val);
-            if count > 0 {
+            if count > 0 || has_dups {
                 if let Ok(serialized) = serde_json::to_string(&val) {
-                    return (serialized, count);
+                    let effective = if has_dups && count == 0 {
+                        self.sanitize_text(line).1
+                    } else {
+                        count
+                    };
+                    return (serialized, effective);
                 }
+                return self.sanitize_text(line);
             }
             return (line.to_string(), count);
         }
@@ -517,6 +596,25 @@ impl DlpEngine {
         // Fallback for non-JSON lines (e.g. raw stderr output)
         self.sanitize_text(line)
     }
+}
+
+/// Recursively masks non-empty strings inside arrays beneath a secret-bearing JSON key.
+fn redact_secret_strings(v: &mut Value) -> usize {
+    match v {
+        Value::String(s) if !s.is_empty() && s != PLACEHOLDER => {
+            *s = PLACEHOLDER.to_string();
+            1
+        }
+        Value::Array(arr) => arr.iter_mut().map(redact_secret_strings).sum(),
+        _ => 0,
+    }
+}
+
+/// `AQ.createAsyncQueueWithConfiguration` is code. A key has digits, capital and small letters.
+fn is_mixed(text: &str) -> bool {
+    text.bytes().any(|b| b.is_ascii_digit())
+        && text.bytes().any(|b| b.is_ascii_uppercase())
+        && text.bytes().any(|b| b.is_ascii_lowercase())
 }
 
 /// Only lower-case words with hyphens, such as the CSS class `sk-toggleable__label-arrow` or the end
@@ -538,17 +636,23 @@ fn is_masked(value: &str) -> bool {
 fn replace_up_to_value<'a>(
     pattern: &Regex,
     text: &'a str,
+    mut written: Option<&mut Written>,
     mut replace: impl FnMut(&regex::Captures) -> String,
 ) -> std::borrow::Cow<'a, str> {
     let mut out = String::new();
     let (mut copied, mut at) = (0, 0);
+    let mut edits = Vec::new();
     while let Some(caps) = pattern.captures_at(text, at) {
         let whole = caps.get(0).expect("group 0 is the match");
         let end = caps.name("val").map_or(whole.end(), |val| val.end());
         let new = replace(&caps);
         out.push_str(&text[copied..whole.start()]);
         // Every replacement keeps what follows the value.
-        out.push_str(&new[..new.len() - (whole.end() - end)]);
+        let new = &new[..new.len() - (whole.end() - end)];
+        out.push_str(new);
+        if written.is_some() && new != &text[whole.start()..end] {
+            edits.push((whole.start()..end, new.to_string()));
+        }
         copied = end;
         at = end;
         if whole.is_empty() {
@@ -559,7 +663,60 @@ fn replace_up_to_value<'a>(
         return text.into();
     }
     out.push_str(&text[copied..]);
+    if let Some(written) = written.as_mut().filter(|_| !edits.is_empty()) {
+        written.apply(text, &edits);
+    }
     out.into()
+}
+
+/// A text with `\u` escapes, and where each byte of the decoded text begins in it. A message has at
+/// most 16 MB, so four bytes are enough.
+#[derive(Default)]
+struct Written {
+    text: String,
+    at: Vec<u32>,
+}
+
+fn offsets(range: std::ops::Range<usize>) -> impl Iterator<Item = u32> {
+    range.map(|at| at as u32)
+}
+
+impl Written {
+    /// Makes the replacements of the decoded text here too. What a replacement keeps around the
+    /// placeholder, such as the name of a password, stays as it is written.
+    fn apply(&mut self, decoded: &str, edits: &[(std::ops::Range<usize>, String)]) {
+        let mut out = Written::default();
+        let mut copied = 0;
+        for (range, new) in edits {
+            let old = &decoded[range.clone()];
+            let (start, end) = new
+                .match_indices(PLACEHOLDER)
+                .map(|(at, _)| (at, new.len() - at - PLACEHOLDER.len()))
+                .find(|(start, end)| {
+                    start + end <= old.len()
+                        && old.starts_with(&new[..*start])
+                        && old.ends_with(&new[new.len() - end..])
+                })
+                .unwrap_or((0, 0));
+            out.copy(self, copied..range.start + start);
+            let middle = &new[start..new.len() - end];
+            out.at
+                .extend(offsets(out.text.len()..out.text.len() + middle.len()));
+            out.text.push_str(middle);
+            copied = range.end - end;
+        }
+        out.copy(self, copied..decoded.len());
+        out.at.push(out.text.len() as u32);
+        *self = out;
+    }
+
+    fn copy(&mut self, from: &Written, range: std::ops::Range<usize>) {
+        let (start, end) = (from.at[range.start], from.at[range.end]);
+        let shift = self.text.len() as u32;
+        self.at
+            .extend(from.at[range].iter().map(|at| at - start + shift));
+        self.text.push_str(&from.text[start as usize..end as usize]);
+    }
 }
 
 /// Long English/CSS/URL identifiers containing `al-` without digits (e.g.
@@ -624,6 +781,27 @@ fn is_correlation_id(key: &str) -> bool {
     )
 }
 
+fn is_shell_expansion(value: &str) -> bool {
+    if let Some(rest) = value.strip_prefix("${") {
+        if let Some((inner, after)) = rest.split_once('}') {
+            return !inner.is_empty()
+                && (after.is_empty() || after.starts_with('/') || after == "}");
+        }
+        // Space-truncated POSIX parameter expansion like `${1:?need password}` -> `${1:?need`.
+        let name_end = rest
+            .bytes()
+            .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+            .unwrap_or(rest.len());
+        return name_end > 0 && rest[name_end..].starts_with(":?");
+    }
+    if let Some(rest) = value.strip_prefix("$(") {
+        if let Some((inner, after)) = rest.split_once(')') {
+            return !inner.is_empty() && (after.is_empty() || after.starts_with('/'));
+        }
+    }
+    false
+}
+
 /// An unquoted value that is code and not a secret: the name itself (`password=password`), a type
 /// (`Optional[str]`, `SecretStr`), a shell expansion (`${X}`), a call (`getpass(prompt)`), a lookup
 /// (`os.environ["X"]`, which ends at the quote) or an attribute such as `settings.API_KEY`. In
@@ -633,8 +811,7 @@ fn is_code_expression(key: &str, value: &str) -> bool {
     let word = value.trim_end_matches(')');
     if word.eq_ignore_ascii_case(key)
         || ["SecretStr", "undefined", "Optional", "Required", "string"].contains(&word)
-        || value.starts_with("${")
-        || value.starts_with("$(")
+        || is_shell_expansion(value)
     {
         return true;
     }

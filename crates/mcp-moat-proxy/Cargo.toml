@@ -15,8 +15,8 @@ categories.workspace = true
 autotests = false
 
 [dependencies]
-mcp-moat-core = { path = "../mcp-moat-core", version = "0.8.0" }
-mcp-moat-tty = { path = "../mcp-moat-tty", version = "0.8.0" }
+mcp-moat-core = { path = "../mcp-moat-core", version = "0.8.1" }
+mcp-moat-tty = { path = "../mcp-moat-tty", version = "0.8.1" }
 tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true
@@ -55,6 +55,10 @@ path = "tests/methods_and_audit.rs"
 [[test]]
 name = "hardening_080"
 path = "tests/hardening_080.rs"
+
+[[test]]
+name = "bug_hunt_081"
+path = "tests/bug_hunt_081.rs"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

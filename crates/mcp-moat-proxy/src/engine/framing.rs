@@ -165,6 +165,162 @@ impl tokio_util::codec::Decoder for LossyLines {
     }
 }
 
+/// Streaming byte-level scanner that reports whether a JSON object contains a top-level
+/// `"method"` member (including Unicode-escaped key names such as `\u006dethod`).
+#[derive(Default)]
+pub(super) struct TopLevelMethodScanner {
+    bom_pos: u8,
+    started: bool,
+    done: bool,
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+    expect_key: bool,
+    capturing_key: bool,
+    key_overflow: bool,
+    key_buf: Vec<u8>,
+    awaiting_colon_for_method: bool,
+    pub(super) has_top_level_method: bool,
+}
+
+impl TopLevelMethodScanner {
+    const MAX_KEY_BYTES: usize = 64;
+
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.done {
+                return;
+            }
+            if !self.started {
+                if self.bom_pos == 1 {
+                    if b == 0xBB {
+                        self.bom_pos = 2;
+                        continue;
+                    }
+                    self.done = true;
+                    return;
+                }
+                if self.bom_pos == 2 {
+                    if b == 0xBF {
+                        self.bom_pos = 0;
+                        continue;
+                    }
+                    self.done = true;
+                    return;
+                }
+                if b == 0xEF {
+                    self.bom_pos = 1;
+                    continue;
+                }
+                if b.is_ascii_whitespace() {
+                    continue;
+                }
+                if b == b'{' {
+                    self.started = true;
+                    self.depth = 1;
+                    self.expect_key = true;
+                    continue;
+                }
+                self.done = true;
+                return;
+            }
+            if self.in_string {
+                if self.escape {
+                    self.escape = false;
+                    self.push_key_byte(b);
+                    continue;
+                }
+                if b == b'\\' {
+                    self.escape = true;
+                    self.push_key_byte(b);
+                    continue;
+                }
+                if b == b'"' {
+                    self.in_string = false;
+                    if self.capturing_key {
+                        self.capturing_key = false;
+                        if !self.key_overflow {
+                            let mut quoted = Vec::with_capacity(self.key_buf.len() + 2);
+                            quoted.push(b'"');
+                            quoted.extend_from_slice(&self.key_buf);
+                            quoted.push(b'"');
+                            if serde_json::from_slice::<String>(&quoted).ok().as_deref()
+                                == Some("method")
+                            {
+                                self.awaiting_colon_for_method = true;
+                            }
+                        }
+                        self.key_buf.clear();
+                        self.key_overflow = false;
+                    }
+                    continue;
+                }
+                self.push_key_byte(b);
+                continue;
+            }
+            if self.awaiting_colon_for_method {
+                if b.is_ascii_whitespace() {
+                    continue;
+                }
+                if b == b':' {
+                    self.has_top_level_method = true;
+                    self.done = true;
+                    return;
+                }
+                self.awaiting_colon_for_method = false;
+            }
+            match b {
+                b'"' => {
+                    self.in_string = true;
+                    if self.depth == 1 && self.expect_key {
+                        self.expect_key = false;
+                        self.capturing_key = true;
+                        self.key_overflow = false;
+                        self.key_buf.clear();
+                    }
+                }
+                b'{' | b'[' => {
+                    self.depth += 1;
+                }
+                b'}' | b']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 0 {
+                        self.done = true;
+                        return;
+                    }
+                }
+                b',' if self.depth == 1 => {
+                    self.expect_key = true;
+                }
+                b':' if self.depth == 1 => {
+                    self.expect_key = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn push_key_byte(&mut self, b: u8) {
+        if self.capturing_key {
+            if self.key_buf.len() < Self::MAX_KEY_BYTES {
+                self.key_buf.push(b);
+            } else {
+                self.key_overflow = true;
+            }
+        }
+    }
+}
+
+pub(super) fn has_top_level_method_bytes(bytes: &[u8]) -> bool {
+    let mut scanner = TopLevelMethodScanner::default();
+    scanner.feed(bytes);
+    scanner.has_top_level_method
+}
+
 /// Like [`LossyLines`], for the output of the server: of a line that is too long, it keeps the
 /// start and the end, where the id of the message is.
 #[derive(Default)]
@@ -172,7 +328,9 @@ pub(super) struct ServerLines {
     /// Bytes that hold no line break.
     seen: usize,
     skipped: Option<(Vec<u8>, Vec<u8>)>,
+    method_scanner: TopLevelMethodScanner,
     pub(super) lost_id: Option<serde_json::Value>,
+    pub(super) lost_is_request: bool,
 }
 
 impl ServerLines {
@@ -186,7 +344,14 @@ impl ServerLines {
     fn too_long(&mut self, rest: &[u8]) -> LinesCodecError {
         let (start, mut end) = self.skipped.take().unwrap_or_default();
         end.extend_from_slice(&rest[rest.len().saturating_sub(Self::EDGE)..]);
-        self.lost_id = id_of_long_message(&Self::line(&start), &Self::line(&end));
+        let start_text = Self::line(&start);
+        let end_text = Self::line(&end);
+        self.lost_id = id_of_long_message(
+            start_text.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{feff}'),
+            &end_text,
+        );
+        self.lost_is_request = self.method_scanner.has_top_level_method;
+        self.method_scanner.reset();
         self.seen = 0;
         LinesCodecError::MaxLineLengthExceeded
     }
@@ -203,7 +368,11 @@ impl tokio_util::codec::Decoder for ServerLines {
         let found = buf[self.seen..].iter().position(|byte| *byte == b'\n');
         let length = found.map_or(buf.len(), |at| self.seen + at);
         if self.skipped.is_none() && length > MAX_FRAME_LIMIT {
+            self.method_scanner.reset();
+            self.method_scanner.feed(&buf[..length]);
             self.skipped = Some((buf[..Self::EDGE].to_vec(), Vec::new()));
+        } else if self.skipped.is_some() {
+            self.method_scanner.feed(&buf[..length]);
         }
         if found.is_some() {
             let line = buf.split_to(length + 1);
@@ -277,5 +446,65 @@ mod lossy_lines_tests {
             }
         }
         assert_eq!(seen, ["lost 7", "{}", "lost \"b\"", "lost null", "end"]);
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_method_scanner_handles_offsets_escapes_and_nested_method() {
+        let long = "x".repeat(MAX_FRAME_LIMIT);
+        let pad = "p".repeat(600);
+        let req_past_edge = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":99,\"pad\":\"{pad}\",\"method\":\"sampling/createMessage\",\"params\":{{\"x\":\"{long}\"}}}}\n"
+        );
+        let req_escaped = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":98,\"\\u006dethod\":\"sampling/createMessage\",\"params\":{{\"x\":\"{long}\"}}}}\n"
+        );
+        let resp_nested_method = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{{\"body\":\"{long}\",\"method\":\"GET\"}}}}\n"
+        );
+
+        for (label, input, expected_id, expected_is_req) in [
+            (
+                "req_past_edge",
+                req_past_edge,
+                Some(serde_json::json!(99)),
+                true,
+            ),
+            (
+                "req_escaped",
+                req_escaped,
+                Some(serde_json::json!(98)),
+                true,
+            ),
+            (
+                "resp_nested_method",
+                resp_nested_method,
+                Some(serde_json::json!(7)),
+                false,
+            ),
+        ] {
+            let mut lines = FramedRead::new(input.as_bytes(), ServerLines::default());
+            let first = lines.next().await;
+            assert!(
+                matches!(first, Some(Err(LinesCodecError::MaxLineLengthExceeded))),
+                "{label}"
+            );
+            assert_eq!(lines.decoder_mut().lost_id.take(), expected_id, "{label}");
+            assert_eq!(
+                lines.decoder_mut().lost_is_request,
+                expected_is_req,
+                "{label}"
+            );
+        }
+
+        // Chunk-split across escape sequence inside top-level key name.
+        let mut scanner = TopLevelMethodScanner::default();
+        for chunk in [
+            br#"{"jsonrpc":"2.0","id":1,"\"#.as_slice(),
+            br#"u006det"#.as_slice(),
+            br#"hod" : "ping"}"#.as_slice(),
+        ] {
+            scanner.feed(chunk);
+        }
+        assert!(scanner.has_top_level_method);
     }
 }

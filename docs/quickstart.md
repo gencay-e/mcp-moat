@@ -108,3 +108,5 @@ To see a decision without a client:
 ```bash
 moat explain --config /path/to/moat.toml --allow . --preset filesystem --tool read_file --args '{"path": "/etc/passwd"}'
 ```
+
+In Windows PowerShell 5.1, write `\"` for every `"` inside the JSON.

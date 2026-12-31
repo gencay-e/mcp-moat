@@ -39,7 +39,7 @@ pub enum AuditDirection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuditDecision {
     Allow,
     Block { reason: String },
@@ -192,19 +192,11 @@ impl AuditEvent {
             return expected == self.entry_hash;
         };
         use hmac::{Hmac, KeyInit, Mac};
-        let bytes = self.entry_hash.as_bytes();
-        if bytes.len() != 64 {
+        let Some(tag) = decode_hex(&self.entry_hash) else {
             return false;
-        }
-        let mut tag = [0u8; 32];
-        for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
-            let Ok(part) = std::str::from_utf8(pair) else {
-                return false;
-            };
-            let Ok(value) = u8::from_str_radix(part, 16) else {
-                return false;
-            };
-            tag[i] = value;
+        };
+        if tag.len() != 32 {
+            return false;
         }
         let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
         mac.update(b"mcp-moat audit hmac-sha256 v1\0");
@@ -264,7 +256,10 @@ impl AuditChain {
         dlp_redactions: Option<usize>,
     ) -> AuditEvent {
         let seq = self.next_sequence;
-        self.next_sequence += 1;
+        self.next_sequence = self
+            .next_sequence
+            .checked_add(1)
+            .expect("AuditChain sequence overflow");
 
         let prev = self.last_hash.clone();
         let entry_hash = AuditEvent::compute_hash(
@@ -377,15 +372,79 @@ pub fn verify_audit_log_with_options(
     key: Option<&[u8]>,
     require_seal: bool,
 ) -> Result<VerificationReport, Box<dyn std::error::Error>> {
-    Ok(verify_chain(reader, key, require_seal, &[])?.0)
+    let empty = std::collections::HashSet::new();
+    Ok(verify_chain(reader, key, require_seal, &empty)?.0)
+}
+
+pub const MAX_AUDIT_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundedLineRead {
+    Eof,
+    Line,
+    TooLong,
+}
+
+/// Reads one `\n`-delimited line into `buf` without allocating past `max_bytes`.
+/// Oversized lines are discarded up to `\n` (or EOF) and reported as `BoundedLineRead::TooLong`.
+pub fn read_bounded_audit_line(
+    reader: &mut impl io::BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<BoundedLineRead> {
+    buf.clear();
+    let mut too_long = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if too_long {
+                return Ok(BoundedLineRead::TooLong);
+            }
+            return Ok(if buf.is_empty() {
+                BoundedLineRead::Eof
+            } else {
+                BoundedLineRead::Line
+            });
+        }
+        let (consume, got_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if !too_long {
+            if buf.len().saturating_add(consume) > max_bytes {
+                buf.clear();
+                too_long = true;
+            } else {
+                buf.extend_from_slice(&available[..consume]);
+            }
+        }
+        reader.consume(consume);
+        if got_nl {
+            return Ok(if too_long {
+                BoundedLineRead::TooLong
+            } else {
+                BoundedLineRead::Line
+            });
+        }
+    }
+}
+
+fn sanitize_error_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 /// Verifies the chain. For every `(session, sequence)` in `wanted`, returns the entry hash seen.
 fn verify_chain(
-    reader: impl io::BufRead,
+    mut reader: impl io::BufRead,
     key: Option<&[u8]>,
     require_seal: bool,
-    wanted: &[(String, u64)],
+    wanted: &std::collections::HashSet<(String, u64)>,
 ) -> io::Result<ChainOutcome> {
     use AuditVerificationStatus::*;
     let mut interrupted = Vec::new();
@@ -394,9 +453,27 @@ fn verify_chain(
     let mut count = 0;
     let done = |report, sessions, seen| Ok((report, sessions, seen));
 
-    // Stream line by line so multi-GB audit logs do not get buffered into RAM.
-    for (line_index, line_res) in reader.split(b'\n').enumerate() {
-        let line_bytes = line_res?;
+    // Stream line by line with a 16 MiB cap so corrupted audit logs cannot exhaust RAM.
+    let mut line_bytes = Vec::new();
+    let mut line_index = 0usize;
+    loop {
+        match read_bounded_audit_line(&mut reader, &mut line_bytes, MAX_AUDIT_LINE_BYTES)? {
+            BoundedLineRead::Eof => break,
+            BoundedLineRead::TooLong => {
+                let message = format!(
+                    "Audit record on line {} exceeds 16 MiB limit",
+                    line_index + 1
+                );
+                return done(
+                    VerificationReport::failed(Tampered, count, None, message),
+                    sessions,
+                    seen,
+                );
+            }
+            BoundedLineRead::Line => {}
+        }
+        let current_line = line_index + 1;
+        line_index += 1;
         // Half a record can end inside a character, so invalid UTF-8 is no read error.
         let line = String::from_utf8_lossy(&line_bytes);
         let trimmed = line.trim();
@@ -409,11 +486,15 @@ fn verify_chain(
             // Half a record: a full disk or a crash ended that session. The chain of every
             // session is still checked, and the log never counts as valid.
             Err(e) if e.is_eof() => {
-                interrupted.push((line_index + 1).to_string());
+                interrupted.push(current_line.to_string());
                 continue;
             }
             Err(e) => {
-                let message = format!("Malformed audit record on line {}: {}", line_index + 1, e);
+                let message = format!(
+                    "Malformed audit record on line {}: {}",
+                    current_line,
+                    sanitize_error_text(&e.to_string())
+                );
                 return done(
                     VerificationReport::failed(Tampered, count, None, message),
                     sessions,
@@ -422,6 +503,22 @@ fn verify_chain(
             }
         };
         count += 1;
+
+        if !matches!(
+            event.hash_algorithm.as_deref(),
+            None | Some(HASH_ALGORITHM_HMAC) | Some(HASH_ALGORITHM_SHA256)
+        ) {
+            return done(
+                VerificationReport::failed(
+                    Tampered,
+                    count,
+                    Some(event.sequence),
+                    format!("Unknown hash_algorithm at sequence {}", event.sequence),
+                ),
+                sessions,
+                seen,
+            );
+        }
 
         if key.is_none() && event.hash_algorithm.as_deref() == Some(HASH_ALGORITHM_HMAC) {
             let message =
@@ -479,12 +576,18 @@ fn verify_chain(
                         seen,
                     );
                 }
-                if event.sequence != *last_seq + 1 {
+                let Some(expected_seq) = last_seq.checked_add(1) else {
+                    return done(
+                        tampered("Sequence number overflow".to_string()),
+                        sessions,
+                        seen,
+                    );
+                };
+                if event.sequence != expected_seq {
                     return done(
                         tampered(format!(
                             "Broken sequence continuity: expected sequence {}, found {}",
-                            *last_seq + 1,
-                            event.sequence
+                            expected_seq, event.sequence
                         )),
                         sessions,
                         seen,
@@ -576,6 +679,7 @@ fn verify_chain(
 
 /// Last verified position of one session at checkpoint time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckpointSession {
     pub session_id: String,
     pub last_sequence: u64,
@@ -635,12 +739,22 @@ impl AuditCheckpoint {
 }
 
 fn decode_hex(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2)
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
         return None;
     }
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let s = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(s, 16).ok()
+        })
         .collect()
 }
 
@@ -651,7 +765,8 @@ pub fn create_audit_checkpoint(
     created_at: String,
 ) -> Result<AuditCheckpoint, VerificationReport> {
     use hmac::Mac;
-    let (report, sessions, _) = verify_chain(reader, Some(key), false, &[]).map_err(|e| {
+    let empty = std::collections::HashSet::new();
+    let (report, sessions, _) = verify_chain(reader, Some(key), false, &empty).map_err(|e| {
         VerificationReport::failed(AuditVerificationStatus::Tampered, 0, None, e.to_string())
     })?;
     if !report.is_valid {
@@ -704,7 +819,7 @@ pub fn verify_audit_log_with_checkpoint(
             "Checkpoint signature does not match (wrong key or modified checkpoint)",
         ));
     }
-    let wanted: Vec<(String, u64)> = checkpoint
+    let wanted: std::collections::HashSet<(String, u64)> = checkpoint
         .sessions
         .iter()
         .map(|s| (s.session_id.clone(), s.last_sequence))
@@ -740,7 +855,8 @@ pub fn verify_audit_log_with_checkpoint(
                     Some(session.last_sequence),
                     format!(
                         "Session {} differs from the checkpoint at sequence {}",
-                        session.session_id, session.last_sequence
+                        session.session_id.escape_debug(),
+                        session.last_sequence
                     ),
                 ))
             }
@@ -751,7 +867,8 @@ pub fn verify_audit_log_with_checkpoint(
                     None,
                     format!(
                         "Session {} is missing records up to checkpointed sequence {}",
-                        session.session_id, session.last_sequence
+                        session.session_id.escape_debug(),
+                        session.last_sequence
                     ),
                 ))
             }

@@ -207,6 +207,9 @@ impl ProxyServer {
                 Err(e) => {
                     // Fail closed: do not leave an unsupervised child running.
                     let _ = child.start_kill();
+                    #[cfg(any(unix, windows))]
+                    child_job.take();
+                    let _ = child.wait().await;
                     return Err(e);
                 }
             };
@@ -327,7 +330,11 @@ impl ProxyServer {
             }
             inbound_result = &mut inbound_handle => {
                 inbound_joined = true;
-                if inbound_result.is_err() { complete = false; }
+                if inbound_result.is_err() {
+                    complete = false;
+                    // Drop approval senders immediately so child_stdin_handle can finish.
+                    cancel_approval_tasks(&approval_tasks, &active_approvals, &shutdown_cancel).await;
+                }
                 // Inbound stream finished (client closed stdin)
                 // Drop writer senders so child_stdin writer task finishes and closes child stdin
                 drop(priority_tx);
@@ -353,7 +360,9 @@ impl ProxyServer {
                         } else {
                             warn!("Child MCP server did not exit in time; killing child process");
                         }
-                        let _ = child.kill().await;
+                        let _ = child.start_kill();
+                        #[cfg(any(unix, windows))]
+                        child_job.take();
                         let _ = child.wait().await;
                         match reason {
                             Stopped(code) => code,
@@ -383,7 +392,9 @@ impl ProxyServer {
                     Err(_) => {
                         complete = false;
                         warn!("Child MCP server did not exit within 3s grace period; killing child process");
-                        let _ = child.kill().await;
+                        let _ = child.start_kill();
+                        #[cfg(any(unix, windows))]
+                        child_job.take();
                         let _ = child.wait().await;
                         1
                     }
@@ -391,7 +402,7 @@ impl ProxyServer {
                 #[cfg(any(unix, windows))]
                 child_job.take();
                 if !matches!(tokio::time::timeout(Duration::from_millis(500), &mut stderr_handle).await, Ok(Ok(()))) { stderr_handle.abort(); complete = false; }
-                exit_code
+                exit_code_after(exit_code, &delivery)
             }
             _ = tokio::signal::ctrl_c() => {
                 complete = false;
@@ -399,10 +410,10 @@ impl ProxyServer {
                 warn!("Received SIGINT/Ctrl+C; terminating child MCP server cleanly");
                 inbound_handle.abort();
                 child_stdin_handle.abort();
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                let _ = child.start_kill();
                 #[cfg(any(unix, windows))]
                 child_job.take();
+                let _ = child.wait().await;
                 if !matches!(tokio::time::timeout(Duration::from_millis(500), &mut stderr_handle).await, Ok(Ok(()))) { stderr_handle.abort(); complete = false; }
                 130
             }
@@ -412,10 +423,10 @@ impl ProxyServer {
                 warn!("Received SIGTERM; terminating child MCP server cleanly");
                 inbound_handle.abort();
                 child_stdin_handle.abort();
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                let _ = child.start_kill();
                 #[cfg(any(unix, windows))]
                 child_job.take();
+                let _ = child.wait().await;
                 if !matches!(tokio::time::timeout(Duration::from_millis(500), &mut stderr_handle).await, Ok(Ok(()))) { stderr_handle.abort(); complete = false; }
                 143
             }

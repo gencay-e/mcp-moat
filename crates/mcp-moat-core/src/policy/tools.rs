@@ -252,91 +252,124 @@ pub(super) fn is_dir_creation_tool(tool_name: &str) -> bool {
 /// True if the name says that the tool moves, copies or deletes, so with a folder also all in it.
 pub(super) fn takes_whole_folder(tool_name: &str) -> bool {
     let lower = tool_name.to_ascii_lowercase();
+    let mut spaced = String::new();
+    let chars: Vec<char> = tool_name.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|idx| chars[idx]);
+        let next = chars.get(i + 1).copied();
+        if c.is_uppercase()
+            && prev.is_some_and(|p| {
+                p.is_lowercase() || (p.is_uppercase() && next.is_some_and(char::is_lowercase))
+            })
+        {
+            spaced.push(' ');
+        }
+        spaced.extend(c.to_lowercase());
+    }
+    let words_match = |wanted: &[&str]| {
+        spaced
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .chain(lower.split(|c: char| !c.is_ascii_alphanumeric()))
+            .any(|word| wanted.contains(&word))
+    };
     [
         "move", "rename", "clean", "prune", "rmtree", "copy", "delete", "remove", "rmdir", "trash",
         "purge", "wipe", "erase", "unlink", "shred", "destroy", "archive", "compress", "zip",
-        "sync", "upload", "transfer",
+        "upload", "transfer",
     ]
     .iter()
     .any(|word| lower.contains(word))
-        || lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| ["rm", "mv", "cp", "del", "tar"].contains(&word))
+        || words_match(&["rm", "mv", "cp", "del", "tar", "sync", "rsync"])
 }
 
-/// True if a word in the name says that the tool reads (`obsidian_get_file_contents`, `readMedia`)
-/// without also naming a write action (`get_or_create`, `check_and_fix`).
-pub(super) fn reads_by_name(tool_name: &str) -> bool {
-    const READ_WORDS: [&str; 32] = [
-        "read",
-        "get",
-        "list",
-        "ls",
-        "search",
-        "find",
-        "view",
-        "show",
-        "cat",
-        "head",
-        "tail",
-        "grep",
-        "fetch",
-        "open",
-        "stat",
-        "info",
-        "tree",
-        "diff",
-        "status",
-        "log",
-        "query",
-        "describe",
-        "load",
-        "check",
-        "count",
-        "analyze",
-        "inspect",
-        "validate",
-        "parse",
-        "summarize",
-        "exists",
-        "preview",
-    ];
-    const WRITE_WORDS: [&str; 34] = [
-        "write",
-        "edit",
-        "create",
-        "delete",
-        "remove",
-        "modify",
-        "update",
-        "append",
-        "patch",
-        "copy",
-        "move",
-        "rename",
-        "save",
-        "replace",
-        "put",
-        "set",
-        "fix",
-        "autofix",
-        "insert",
-        "exec",
-        "run",
-        "eval",
-        "install",
-        "apply",
-        "push",
-        "drop",
-        "truncate",
-        "wipe",
-        "purge",
-        "clean",
-        "unlink",
-        "touch",
-        "overwrite",
-        "erase",
-    ];
+const READ_WORDS: [&str; 32] = [
+    "read",
+    "get",
+    "list",
+    "ls",
+    "search",
+    "find",
+    "view",
+    "show",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "fetch",
+    "open",
+    "stat",
+    "info",
+    "tree",
+    "diff",
+    "status",
+    "log",
+    "query",
+    "describe",
+    "load",
+    "check",
+    "count",
+    "analyze",
+    "inspect",
+    "validate",
+    "parse",
+    "summarize",
+    "exists",
+    "preview",
+];
+/// Words that only occur in the names of tools that write.
+const WRITE_WORDS: [&str; 21] = [
+    "write",
+    "edit",
+    "create",
+    "delete",
+    "remove",
+    "modify",
+    "update",
+    "append",
+    "rename",
+    "replace",
+    "autofix",
+    "insert",
+    "exec",
+    "execute",
+    "drop",
+    "truncate",
+    "wipe",
+    "purge",
+    "unlink",
+    "overwrite",
+    "erase",
+];
+/// Words that can also be a thing: `get_workflow_run`, `get_data_set`, `list_posts`.
+const WRITE_OR_THING_WORDS: [&str; 24] = [
+    "patch",
+    "copy",
+    "move",
+    "save",
+    "put",
+    "set",
+    "fix",
+    "run",
+    "eval",
+    "install",
+    "apply",
+    "push",
+    "clean",
+    "touch",
+    "trash",
+    "add",
+    "post",
+    "send",
+    "reply",
+    "merge",
+    "fork",
+    "kill",
+    "terminate",
+    "upload",
+];
+
+/// The words of a name, split at signs and capital letters, and then only at signs.
+fn name_words(tool_name: &str) -> Vec<String> {
     let mut spaced = String::new();
     for c in tool_name.chars() {
         if c.is_uppercase() {
@@ -344,7 +377,7 @@ pub(super) fn reads_by_name(tool_name: &str) -> bool {
         }
         spaced.extend(c.to_lowercase());
     }
-    let words: Vec<String> = spaced
+    spaced
         .split(|c: char| !c.is_alphanumeric())
         .chain(
             tool_name
@@ -353,11 +386,43 @@ pub(super) fn reads_by_name(tool_name: &str) -> bool {
         )
         .filter(|w| !w.is_empty())
         .map(str::to_string)
-        .collect();
+        .collect()
+}
+
+/// True if the name says somewhere that the tool writes (`filesystem__write_file`, `fileDelete`).
+pub(super) fn writes_by_name(tool_name: &str) -> bool {
+    // Without the name of the server: `open_webui__delete_user`, `fs.writeFile`
+    let own = tool_name
+        .rsplit([':', '.', '/'])
+        .next()
+        .unwrap_or(tool_name);
+    let own = own.rsplit("__").next().unwrap_or(own);
+    let words = name_words(own);
+    let is =
+        |word: Option<&String>, list: &[&str]| word.is_some_and(|w| list.contains(&w.as_str()));
     if words
         .iter()
         .any(|word| WRITE_WORDS.contains(&word.as_str()))
     {
+        return true;
+    }
+    let names_a_reading = ["get", "list", "info", "show", "view", "search", "read"];
+    let reads = words.iter().any(|word| READ_WORDS.contains(&word.as_str()));
+    words.iter().enumerate().any(|(i, word)| {
+        WRITE_OR_THING_WORDS.contains(&word.as_str())
+            && (!reads
+                || (i == 0 && !is(words.last(), &names_a_reading))
+                || (i > 0 && is(words.get(i - 1), &["or", "and"])))
+    })
+}
+
+/// True if a word in the name says that the tool reads (`obsidian_get_file_contents`, `readMedia`)
+/// without also naming a write action (`get_or_create`, `check_and_fix`).
+pub(super) fn reads_by_name(tool_name: &str) -> bool {
+    let words = name_words(tool_name);
+    if words.iter().any(|word| {
+        WRITE_WORDS.contains(&word.as_str()) || WRITE_OR_THING_WORDS.contains(&word.as_str())
+    }) {
         return false;
     }
     words.iter().any(|word| READ_WORDS.contains(&word.as_str()))

@@ -132,6 +132,8 @@ non_file_tools = ["list_issues"]
 cargo install --locked mcp-moat
 ```
 
+This project has no npm package. `npx mcp-moat` runs an unrelated project with the same name.
+
 ### From a release
 
 1. Download the archive for your system and `SHA256SUMS` from the [Releases page](https://github.com/gencay-e/mcp-moat/releases).
@@ -174,6 +176,8 @@ The binary is `target/release/moat` (`moat.exe` on Windows).
 * [Contributing](https://github.com/gencay-e/mcp-moat/blob/main/CONTRIBUTING.md): build, tests and crates
 
 moat is tested in CI on Linux, macOS and Windows and against [eight real MCP servers](https://github.com/gencay-e/mcp-moat/blob/main/docs/reference.md#tested-against-real-mcp-servers).
+
+MCP Registry name: `io.github.gencay-e/mcp-moat` (mcp-name: io.github.gencay-e/mcp-moat)
 
 ## License
 

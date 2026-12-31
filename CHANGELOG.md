@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.8.1 (2026-12-31)
+
+Security release. Everyone should update: 0.8.0 does not mask the installation tokens that GitHub Apps get since October 2026.
+
+### Upgrade notes
+
+* `--read-only` and `require_approval_on_write` cover more tools of `always_allow_tools`: a writing word anywhere in the name counts, as in `filesystem__write_file` or `fileDelete`. A tool that only reads but has such a name is blocked or asks as well.
+* `scrub_env` removes more variables: names that end in `_KEY` (except `PUBLIC_KEY`), `_APIKEY`, `_AUTH` and `_PASSPHRASE`, and `PASS`, `PASSPHRASE`, `APIKEY`, `SECRETS` and `CREDENTIALS`. If a server needs one of them, list it in `pass_env`.
+* Paths are checked under every argument name also for tools in `non_file_tools`. If an argument only looks like a path (`/Users/0/name`), list its name in `ignore_path_keys`.
+* A call with more than 1,000 paths is blocked.
+* Two presets whose names differ only in upper and lower case are a configuration error. Before, it was a matter of chance which one was used.
+
+### Security
+
+* **Masking:** New are the `ghs_<id>_<JWT>` tokens of GitHub Apps and longer GitHub tokens, more GitLab tokens, Slack `xoxc-` and `xoxd-` tokens and workflow and trigger addresses, Google `AQ.` keys, and `whsec_` secrets with `+` and `/`. Tokens that end with `-` are masked completely. Secrets written with `\u` escapes inside a text are found.
+* **Approval:** The diff of a `write_file` call shows each change with three lines around it. In a long file, the change itself could be missing from the prompt.
+* **Paths:** `non_file_tools` turned off the check of absolute paths, `~/` and `../` under argument names that moat does not know.
+* **Audit log:** Tool and method names and short passwords in the summary of a call were written in plain text. Every field is now limited to 4 KB; before, one call could add up to 16 MB.
+* **git:** With the git preset, `amend`, `noVerify` and `force` ask first. Links in `.git/config`, `.git/hooks` and `alternates` that lead outside are found.
+* **Commands:** `rm -rf` with `//*`, `/./*` or `/**`, and with the program in `shell` and the rest in `args`, is blocked. Before, moat only asked.
+* **Windows:** A pointer file in a repository could make moat contact a network path before it was rejected.
+* **Load:** A list of very many paths, a diff of very different files or a message with many repeated parts could keep moat busy for minutes.
+
+### Fixed
+
+* With the git preset, `git_switch` and `git_restore` ask instead of being blocked as unknown tools.
+* `max_output_bytes` also limits results that consist of many short fields.
+* An error for an answer that cannot be read has the id of its call in more cases, so the client does not wait for its timeout.
+* `moat audit checkpoint` replaces its file in one step, and `audit tail` and `audit query` read at most 16 MB per line.
+* `codegen` stops at servers that send endless pages.
+* `cargo binstall mcp-moat` installs the binaries of the GitHub release.
+
 ## 0.8.0 (2026-12-26)
 
 Security release. Everyone should update, above all if you use moat with a git server. 0.7.1 was never released; its fixes are included here.

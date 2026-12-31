@@ -6,7 +6,7 @@ use std::collections::HashMap;
 pub(super) struct ActiveApprovals {
     next_token: u64,
     by_id: HashMap<serde_json::Value, u64>,
-    all: HashMap<u64, (tokio::task::AbortHandle, Arc<AtomicBool>)>,
+    all: HashMap<u64, (Option<tokio::task::AbortHandle>, Arc<AtomicBool>)>,
 }
 
 impl ActiveApprovals {
@@ -20,18 +20,30 @@ impl ActiveApprovals {
         token
     }
 
-    pub(super) fn insert(
+    /// Registers the cancellation slot before spawning so shutdown or cancel cannot miss the task.
+    pub(super) fn reserve(
         &mut self,
         token: u64,
         req_id: Option<serde_json::Value>,
-        handle: tokio::task::AbortHandle,
         flag: Arc<AtomicBool>,
     ) {
         if let Some(id) = req_id {
             // A client that uses an id twice still gets an answer to both calls.
             self.by_id.insert(id, token);
         }
-        self.all.insert(token, (handle, flag));
+        self.all.insert(token, (None, flag));
+    }
+
+    pub(super) fn attach_handle(&mut self, token: u64, handle: tokio::task::AbortHandle) {
+        if let Some((slot, flag)) = self.all.get_mut(&token) {
+            if flag.load(Ordering::Acquire) {
+                handle.abort();
+                return;
+            }
+            *slot = Some(handle);
+        } else {
+            handle.abort();
+        }
     }
 
     pub(super) fn remove(&mut self, token: u64, req_id: Option<&serde_json::Value>) {
@@ -49,7 +61,9 @@ impl ActiveApprovals {
         };
         if let Some((handle, flag)) = self.all.remove(&token) {
             flag.store(true, Ordering::Release);
-            handle.abort();
+            if let Some(handle) = handle {
+                handle.abort();
+            }
             return true;
         }
         false
@@ -59,7 +73,12 @@ impl ActiveApprovals {
         let finished: Vec<u64> = self
             .all
             .iter()
-            .filter_map(|(token, (handle, _))| handle.is_finished().then_some(*token))
+            .filter_map(|(token, (handle, _))| {
+                handle
+                    .as_ref()
+                    .is_some_and(tokio::task::AbortHandle::is_finished)
+                    .then_some(*token)
+            })
             .collect();
         for token in finished {
             self.all.remove(&token);
@@ -71,7 +90,9 @@ impl ActiveApprovals {
         self.by_id.clear();
         for (_, (handle, flag)) in self.all.drain() {
             flag.store(true, Ordering::Release);
-            handle.abort();
+            if let Some(handle) = handle {
+                handle.abort();
+            }
         }
     }
 }

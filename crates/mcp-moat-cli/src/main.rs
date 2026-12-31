@@ -10,7 +10,7 @@ use mcp_moat_core::{
 };
 use mcp_moat_proxy::ProxyServer;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -597,9 +597,42 @@ fn report_verification(path: &Path, report: &VerificationReport, key: Option<&[u
         eprintln!("  Tampered Sequence:     #{}", seq);
     }
     if let Some(err) = &report.error_message {
-        eprintln!("  Error Details:         {}", err);
+        eprintln!(
+            "  Error Details:         {}",
+            mcp_moat_tty::display_safe(err, false)
+        );
     }
     std::process::exit(1);
+}
+
+const MAX_CHECKPOINT_BYTES: u64 = 1024 * 1024;
+
+fn read_bounded_checkpoint_bytes(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("Failed to open checkpoint '{}'", path.display()))?;
+    if !file.metadata()?.is_file() {
+        anyhow::bail!("Checkpoint path '{}' is not a regular file", path.display());
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_CHECKPOINT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("Failed to read checkpoint '{}'", path.display()))?;
+    if (buf.len() as u64) > MAX_CHECKPOINT_BYTES {
+        anyhow::bail!(
+            "Checkpoint '{}' exceeds maximum allowed size (1 MiB)",
+            path.display()
+        );
+    }
+    Ok(buf)
 }
 
 fn print_line(line: std::fmt::Arguments<'_>) {
@@ -736,9 +769,15 @@ async fn main() -> Result<()> {
             let (explanation, target) = match (tool, resource) {
                 (Some(name), _) => {
                     let arguments = args
-                        .map(|a| serde_json::from_str::<serde_json::Value>(&a))
-                        .transpose()
-                        .context("--args must be JSON")?;
+                        .map(|a| {
+                            let val = serde_json::from_str::<serde_json::Value>(&a)
+                                .context("--args must be JSON")?;
+                            if mcp_moat_core::has_duplicate_json_keys(&a) {
+                                anyhow::bail!("--args contains duplicate JSON keys");
+                            }
+                            Ok::<_, anyhow::Error>(val)
+                        })
+                        .transpose()?;
                     let call = ToolCallParams {
                         name: name.clone(),
                         arguments,
@@ -951,9 +990,10 @@ async fn main() -> Result<()> {
                     })?
                     } => Ok(found),
                 };
-                let _ = child.kill().await;
+                let _ = child.start_kill();
                 #[cfg(any(unix, windows))]
                 drop(child_job);
+                let _ = child.wait().await;
 
                 match found_tools {
                     Ok(found) => found?,
@@ -1005,10 +1045,8 @@ async fn main() -> Result<()> {
                         let key = key.as_deref().context(
                             "MOAT_AUDIT_KEY is required to verify against a signed checkpoint",
                         )?;
-                        let text = std::fs::read_to_string(checkpoint_path).with_context(|| {
-                            format!("Failed to read checkpoint '{}'", checkpoint_path.display())
-                        })?;
-                        let checkpoint: AuditCheckpoint = serde_json::from_str(&text)
+                        let bytes = read_bounded_checkpoint_bytes(checkpoint_path)?;
+                        let checkpoint: AuditCheckpoint = serde_json::from_slice(&bytes)
                             .with_context(|| {
                                 format!("Invalid checkpoint '{}'", checkpoint_path.display())
                             })?;
@@ -1071,39 +1109,91 @@ async fn main() -> Result<()> {
                         let json = serde_json::to_string_pretty(&checkpoint)?;
                         match output {
                             Some(out) => {
-                                if std::fs::symlink_metadata(&out)
-                                    .is_ok_and(|m| m.file_type().is_symlink())
-                                {
-                                    anyhow::bail!(
-                                        "Refusing to follow symlink at checkpoint path '{}'",
-                                        out.display()
-                                    );
+                                match std::fs::symlink_metadata(&out) {
+                                    Ok(meta) => {
+                                        if meta.file_type().is_symlink() {
+                                            anyhow::bail!(
+                                                "Refusing to follow symlink at checkpoint path '{}'",
+                                                out.display()
+                                            );
+                                        }
+                                        if !meta.file_type().is_file() {
+                                            anyhow::bail!(
+                                                "'{}' exists and is no checkpoint; it is not overwritten",
+                                                out.display()
+                                            );
+                                        }
+                                        // A checkpoint is never written over anything else, above
+                                        // all not over the log, also not through a hard link.
+                                        let is_existing_checkpoint = read_bounded_checkpoint_bytes(
+                                            &out,
+                                        )
+                                        .ok()
+                                        .is_some_and(|old| {
+                                            serde_json::from_slice::<AuditCheckpoint>(&old).is_ok()
+                                        });
+                                        if !is_existing_checkpoint {
+                                            anyhow::bail!(
+                                                "'{}' exists and is no checkpoint; it is not overwritten",
+                                                out.display()
+                                            );
+                                        }
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(e) => {
+                                        return Err(e).with_context(|| {
+                                            format!(
+                                                "Failed to inspect checkpoint path '{}'",
+                                                out.display()
+                                            )
+                                        });
+                                    }
                                 }
-                                // A checkpoint is never written over anything else, above all not
-                                // over the log, also not through a hard link.
-                                if std::fs::read(&out).is_ok_and(|old| {
-                                    !old.is_empty()
-                                        && serde_json::from_slice::<AuditCheckpoint>(&old).is_err()
-                                }) {
-                                    anyhow::bail!(
-                                        "'{}' exists and is no checkpoint; it is not overwritten",
-                                        out.display()
-                                    );
-                                }
+                                let file_name = out
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("checkpoint");
+                                let tmp = out.with_file_name(format!(
+                                    ".{file_name}.tmp.{}",
+                                    std::process::id()
+                                ));
                                 let mut options = std::fs::OpenOptions::new();
-                                options.write(true).create(true).truncate(true);
+                                options.write(true).create_new(true);
                                 #[cfg(unix)]
                                 {
                                     use std::os::unix::fs::OpenOptionsExt;
                                     options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
                                 }
-                                let mut file = options.open(&out).with_context(|| {
-                                    format!("Failed to write checkpoint '{}'", out.display())
-                                })?;
-                                file.write_all(format!("{json}\n").as_bytes())
-                                    .with_context(|| {
-                                        format!("Failed to write checkpoint '{}'", out.display())
+                                let write_res = (|| -> Result<()> {
+                                    let mut file = options.open(&tmp).with_context(|| {
+                                        format!(
+                                            "Failed to create temp checkpoint '{}'",
+                                            tmp.display()
+                                        )
                                     })?;
+                                    file.write_all(format!("{json}\n").as_bytes())
+                                        .with_context(|| {
+                                            format!(
+                                                "Failed to write checkpoint '{}'",
+                                                out.display()
+                                            )
+                                        })?;
+                                    file.flush().with_context(|| {
+                                        format!("Failed to flush checkpoint '{}'", out.display())
+                                    })?;
+                                    file.sync_all().with_context(|| {
+                                        format!("Failed to sync checkpoint '{}'", out.display())
+                                    })?;
+                                    drop(file);
+                                    std::fs::rename(&tmp, &out).with_context(|| {
+                                        format!("Failed to replace checkpoint '{}'", out.display())
+                                    })?;
+                                    Ok(())
+                                })();
+                                if let Err(err) = write_res {
+                                    let _ = std::fs::remove_file(&tmp);
+                                    return Err(err);
+                                }
                                 eprintln!(
                                     "[moat] Checkpoint of {} records in {} sessions written to {}",
                                     checkpoint.total_records,
@@ -1136,15 +1226,30 @@ async fn main() -> Result<()> {
                 }
                 let file = File::open(&path)
                     .with_context(|| format!("Failed to open audit log '{}'", path.display()))?;
-                let reader = BufReader::new(file);
+                let mut reader = BufReader::new(file);
 
                 let mut matched_count = 0;
                 let mut violation_count = 0;
                 let mut malformed_count = 0;
+                let mut line_buf = Vec::new();
                 // Half a record can end inside a character, so invalid UTF-8 is no read error.
-                for line_res in reader.split(b'\n') {
-                    let line = line_res?;
-                    let line = String::from_utf8_lossy(&line);
+                loop {
+                    match mcp_moat_core::audit::read_bounded_audit_line(
+                        &mut reader,
+                        &mut line_buf,
+                        mcp_moat_core::audit::MAX_AUDIT_LINE_BYTES,
+                    )? {
+                        mcp_moat_core::audit::BoundedLineRead::Eof => break,
+                        mcp_moat_core::audit::BoundedLineRead::TooLong => {
+                            malformed_count += 1;
+                            eprintln!(
+                                "[moat] Warning: Malformed audit record encountered (line exceeds 16 MiB)."
+                            );
+                            continue;
+                        }
+                        mcp_moat_core::audit::BoundedLineRead::Line => {}
+                    }
+                    let line = String::from_utf8_lossy(&line_buf);
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -1182,7 +1287,10 @@ async fn main() -> Result<()> {
                         }
                         Err(e) => {
                             malformed_count += 1;
-                            eprintln!("[moat] Warning: Malformed audit record encountered: {}", e);
+                            eprintln!(
+                                "[moat] Warning: Malformed audit record encountered: {}",
+                                mcp_moat_tty::display_safe(&e.to_string(), false)
+                            );
                         }
                     }
                 }
@@ -1216,26 +1324,68 @@ async fn main() -> Result<()> {
 
                 use std::collections::VecDeque;
 
+                const MAX_TAIL_LINE_BYTES: usize = 16 * 1024 * 1024;
+                let mut discarding_long_line = false;
+
                 if lines > 0 {
+                    use std::io::BufRead;
                     let mut ring_buffer = VecDeque::new();
-                    while reader.read_until(b'\n', &mut line_buf)? != 0 {
-                        if follow && !line_buf.ends_with(b"\n") {
+                    loop {
+                        let available = reader.fill_buf()?;
+                        if available.is_empty() {
+                            if !follow && !discarding_long_line && !line_buf.is_empty() {
+                                if !line_buf.trim_ascii().is_empty() {
+                                    if ring_buffer.len() == lines {
+                                        ring_buffer.pop_front();
+                                    }
+                                    ring_buffer.push_back(std::mem::take(&mut line_buf));
+                                } else {
+                                    line_buf.clear();
+                                }
+                            }
                             break;
                         }
-                        if line_buf.trim_ascii().is_empty() {
-                            line_buf.clear();
+                        let (consume, got_nl) = match available.iter().position(|&b| b == b'\n') {
+                            Some(pos) => (pos + 1, true),
+                            None => (available.len(), false),
+                        };
+                        if discarding_long_line {
+                            reader.consume(consume);
+                            if got_nl {
+                                discarding_long_line = false;
+                            }
                             continue;
                         }
-                        if ring_buffer.len() == lines {
-                            ring_buffer.pop_front();
+                        if line_buf.len().saturating_add(consume) > MAX_TAIL_LINE_BYTES {
+                            eprintln!(
+                                "[moat] Warning: Dropping oversized audit tail line (>16 MB)."
+                            );
+                            line_buf.clear();
+                            discarding_long_line = !got_nl;
+                            reader.consume(consume);
+                            continue;
                         }
-                        ring_buffer.push_back(std::mem::take(&mut line_buf));
+                        line_buf.extend_from_slice(&available[..consume]);
+                        reader.consume(consume);
+                        if got_nl {
+                            if !line_buf.trim_ascii().is_empty() {
+                                if ring_buffer.len() == lines {
+                                    ring_buffer.pop_front();
+                                }
+                                ring_buffer.push_back(std::mem::take(&mut line_buf));
+                            } else {
+                                line_buf.clear();
+                            }
+                        }
                     }
 
                     for line in &ring_buffer {
                         match serde_json::from_slice::<AuditEvent>(line) {
                             Ok(event) => println!("{}", format_audit_event(&event)),
-                            Err(e) => eprintln!("[moat] Warning: Malformed audit record: {}", e),
+                            Err(e) => eprintln!(
+                                "[moat] Warning: Malformed audit record: {}",
+                                mcp_moat_tty::display_safe(&e.to_string(), false)
+                            ),
                         }
                     }
                 }
@@ -1248,32 +1398,48 @@ async fn main() -> Result<()> {
                         seek_to_audit_follow_start(&mut file)?;
                     }
                     let mut reader = tokio::io::BufReader::new(tokio::fs::File::from_std(file));
-
-                    const MAX_TAIL_LINE_BYTES: usize = 16 * 1024 * 1024;
                     loop {
-                        match reader.read_until(b'\n', &mut line_buf).await {
-                            Ok(0) => {
+                        match reader.fill_buf().await {
+                            Ok([]) => {
                                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                             }
-                            Ok(_) if line_buf.len() > MAX_TAIL_LINE_BYTES => {
-                                eprintln!(
-                                    "[moat] Warning: Dropping oversized audit tail line (>16 MB)."
-                                );
-                                line_buf.clear();
-                            }
-                            Ok(_) if line_buf.ends_with(b"\n") => {
-                                if !line_buf.trim_ascii().is_empty() {
-                                    match serde_json::from_slice::<AuditEvent>(&line_buf) {
-                                        Ok(event) => println!("{}", format_audit_event(&event)),
-                                        Err(e) => eprintln!(
-                                            "[moat] Warning: Malformed audit record: {}",
-                                            e
-                                        ),
+                            Ok(available) => {
+                                let (consume, got_nl) =
+                                    match available.iter().position(|&b| b == b'\n') {
+                                        Some(pos) => (pos + 1, true),
+                                        None => (available.len(), false),
+                                    };
+                                if discarding_long_line {
+                                    reader.consume(consume);
+                                    if got_nl {
+                                        discarding_long_line = false;
                                     }
+                                    continue;
                                 }
-                                line_buf.clear();
+                                if line_buf.len().saturating_add(consume) > MAX_TAIL_LINE_BYTES {
+                                    eprintln!(
+                                        "[moat] Warning: Dropping oversized audit tail line (>16 MB)."
+                                    );
+                                    line_buf.clear();
+                                    discarding_long_line = !got_nl;
+                                    reader.consume(consume);
+                                    continue;
+                                }
+                                line_buf.extend_from_slice(&available[..consume]);
+                                reader.consume(consume);
+                                if got_nl {
+                                    if !line_buf.trim_ascii().is_empty() {
+                                        match serde_json::from_slice::<AuditEvent>(&line_buf) {
+                                            Ok(event) => println!("{}", format_audit_event(&event)),
+                                            Err(e) => eprintln!(
+                                                "[moat] Warning: Malformed audit record: {}",
+                                                mcp_moat_tty::display_safe(&e.to_string(), false)
+                                            ),
+                                        }
+                                    }
+                                    line_buf.clear();
+                                }
                             }
-                            Ok(_) => {}
                             Err(e) => {
                                 eprintln!("[moat] Error reading audit tail: {}", e);
                                 break;

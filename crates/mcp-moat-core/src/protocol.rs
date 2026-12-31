@@ -326,6 +326,7 @@ pub fn parse_completion_request(params: Option<&Value>) -> Result<CompletionChec
         "Invalid params: 'argument.value' is required for completion/complete".to_string()
     })?;
     let mut prompt_calls = Vec::new();
+    let mut ctx_map_opt = None;
     if let Some(context) = params.get("context").filter(|value| !value.is_null()) {
         let ctx_obj = context.as_object().ok_or_else(|| {
             "Invalid params: 'context' must be an object for completion/complete".to_string()
@@ -335,6 +336,7 @@ pub fn parse_completion_request(params: Option<&Value>) -> Result<CompletionChec
                 "Invalid params: 'context.arguments' must be an object for completion/complete"
                     .to_string()
             })?;
+            ctx_map_opt = Some(ctx_map.clone());
             prompt_calls.push(ToolCallParams {
                 name: prompt_name.clone(),
                 arguments: Some(Value::Object(ctx_map.clone())),
@@ -346,6 +348,15 @@ pub fn parse_completion_request(params: Option<&Value>) -> Result<CompletionChec
     // Clients ask for completions before anything is typed. An empty value names no file.
     if arg_value.as_str() != Some("") {
         single.insert(arg_name.to_string(), arg_value.clone());
+    }
+    if let Some(mut merged) = ctx_map_opt {
+        if !single.is_empty() {
+            merged.extend(single.clone());
+            prompt_calls.push(ToolCallParams {
+                name: prompt_name.clone(),
+                arguments: Some(Value::Object(merged)),
+            });
+        }
     }
     prompt_calls.push(ToolCallParams {
         name: prompt_name,

@@ -75,6 +75,12 @@ pub fn filter_environment(
                         | "API_KEY"
                         | "SECRET_KEY"
                         | "PGPASSWORD"
+                        | "PASS"
+                        | "PASSWD"
+                        | "PASSPHRASE"
+                        | "APIKEY"
+                        | "SECRETS"
+                        | "CREDENTIALS"
                         | "MYSQL_PWD"
                         | "PGPASSFILE"
                         | "AWS_ACCESS_KEY_ID"
@@ -95,8 +101,6 @@ pub fn filter_environment(
                         | "GIT_CONFIG_SYSTEM"
                         | "GIT_CONFIG_NOSYSTEM"
                         | "GIT_CONFIG_PARAMETERS"
-                        | "GIT_SSH"
-                        | "GIT_SSH_COMMAND"
                         | "GIT_EXEC_PATH"
                         | "GIT_TEMPLATE_DIR"
                         | "GIT_PAGER"
@@ -106,9 +110,6 @@ pub fn filter_environment(
                         | "GIT_ASKPASS"
                         | "GIT_PROXY_COMMAND"
                         | "GIT_SSL_NO_VERIFY"
-                        | "LD_PRELOAD"
-                        | "LD_LIBRARY_PATH"
-                        | "LD_AUDIT"
                         | "GLIBC_TUNABLES"
                         | "NODE_OPTIONS"
                         | "NODE_TLS_REJECT_UNAUTHORIZED"
@@ -123,7 +124,10 @@ pub fn filter_environment(
                         | "ENV"
                         | "ZDOTDIR"
                         | "RUSTC_WRAPPER"
-                ) || upper.ends_with("_API_KEY")
+                ) || (upper.ends_with("_KEY") && !upper.ends_with("PUBLIC_KEY"))
+                    || upper.ends_with("_APIKEY")
+                    || upper.ends_with("_AUTH")
+                    || upper.ends_with("_PASSPHRASE")
                     || upper.ends_with("_PAT")
                     || upper.contains("_SECRET")
                     || upper.ends_with("_TOKEN")
@@ -138,6 +142,8 @@ pub fn filter_environment(
                     || upper.starts_with("MOAT_")
                     || upper.starts_with("GIT_CONFIG_KEY_")
                     || upper.starts_with("GIT_CONFIG_VALUE_")
+                    || upper.starts_with("GIT_SSH")
+                    || upper.starts_with("LD_")
                     || upper.starts_with("DYLD_")
                     || upper.starts_with("BASH_FUNC_"))
         })

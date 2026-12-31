@@ -69,6 +69,8 @@ impl PolicyConfig {
                     "git_commit".to_string(),
                     "git_push".to_string(),
                     "git_checkout".to_string(),
+                    "git_switch".to_string(),
+                    "git_restore".to_string(),
                     "git_reset".to_string(),
                     "git_merge".to_string(),
                     "git_add".to_string(),

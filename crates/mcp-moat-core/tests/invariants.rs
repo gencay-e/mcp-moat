@@ -930,6 +930,16 @@ fn table(preset: &str) -> Vec<Row> {
                 json!({"repo_path": jp("repo"), "branch_name": "main"}),
                 "ask",
             ),
+            row(
+                "git_switch",
+                json!({"repo_path": jp("repo"), "branch_name": "main"}),
+                "ask",
+            ),
+            row(
+                "git_restore",
+                json!({"repo_path": jp("repo"), "files": ["a.txt"]}),
+                "ask",
+            ),
             row("git_push", json!({"repo_path": jp("repo")}), "ask"),
             row("git_reset", json!({"repo_path": jp("repo")}), "ask"),
             row(

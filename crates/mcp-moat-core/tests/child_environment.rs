@@ -102,3 +102,44 @@ fn pass_environment_uses_platform_case_rules_for_unicode_names() {
         assert!(filtered.is_empty());
     }
 }
+
+#[test]
+fn scrub_env_removes_common_names_of_secrets() {
+    let config = mcp_moat_core::PolicyConfig::default();
+    let left = |names: &[&str]| -> Vec<String> {
+        mcp_moat_core::child_env::filter_environment(
+            names.iter().map(|name| (name.into(), "x".into())),
+            &config,
+        )
+        .into_iter()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect()
+    };
+    let secrets = [
+        "PRIVATE_KEY",
+        "MY_PRIVATE_KEY",
+        "ENCRYPTION_KEY",
+        "STRIPE_KEY",
+        "OPENAI_KEY",
+        "ACCESS_KEY",
+        "APIKEY",
+        "MY_APIKEY",
+        "PASS",
+        "PASSPHRASE",
+        "SECRETS",
+        "CREDENTIALS",
+        "NODE_AUTH",
+    ];
+    assert_eq!(left(&secrets), Vec::<String>::new());
+    let kept = [
+        "PATH",
+        "HOME",
+        "SSH_AUTH_SOCK",
+        "PUBLIC_KEY",
+        "MY_PUBLIC_KEY",
+        "KEYBOARD",
+        "MONKEY",
+        "AUTHOR",
+    ];
+    assert_eq!(left(&kept), kept);
+}

@@ -861,9 +861,13 @@ fn clean_text(text: &str) -> String {
         .collect()
 }
 
-/// A name for a table cell in backticks: characters that would end the cell are replaced.
+/// A name for a table cell in backticks: characters that would end the cell or inject markup are
+/// replaced or escaped.
 fn cell(name: &str) -> String {
-    clean_text(name).replace(|c: char| c.is_control() || matches!(c, '`' | '|'), "_")
+    clean_text(name)
+        .replace(|c: char| c.is_control() || matches!(c, '`' | '|'), "_")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn render_compact_markdown(tools: &[&Value]) -> String {

@@ -197,3 +197,96 @@ fn every_example_of_the_template_can_be_used() {
         .success());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn explain_rejects_duplicate_json_keys_and_checkpoint_refuses_empty_file() {
+    let dir = ScratchDir::new("bh081");
+    let dup = Command::new(moat_bin())
+        .args([
+            "explain",
+            "--no-config",
+            "--allow",
+            &dir.path().to_string_lossy(),
+            "--tool",
+            "read_file",
+            "--args",
+            r#"{"path":"/etc/passwd","path":"ok.txt"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !dup.status.success(),
+        "explain must reject duplicate JSON keys"
+    );
+
+    let bad_json = Command::new(moat_bin())
+        .args([
+            "explain",
+            "--no-config",
+            "--allow",
+            &dir.path().to_string_lossy(),
+            "--tool",
+            "read_file",
+            "--args",
+            "{bad",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_json.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad_json.stderr);
+    assert!(
+        bad_stderr.contains("--args must be JSON"),
+        "expected JSON syntax error, got: {bad_stderr}"
+    );
+
+    let empty = dir.path().join("existing-empty");
+    std::fs::write(&empty, "").unwrap();
+    let log = dir.path().join("audit.jsonl");
+    let wrap = Command::new(moat_bin())
+        .current_dir(dir.path())
+        .env("MOAT_AUDIT_KEY", "k".repeat(32))
+        .args([
+            "wrap",
+            "--no-config",
+            "--audit-log",
+            &log.to_string_lossy(),
+            "--",
+            moat_bin(),
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert!(wrap.status.success(), "{wrap:?}");
+    let ckpt = Command::new(moat_bin())
+        .env("MOAT_AUDIT_KEY", "k".repeat(32))
+        .args([
+            "audit",
+            "checkpoint",
+            &log.to_string_lossy(),
+            "-o",
+            &empty.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !ckpt.status.success(),
+        "checkpoint must refuse to overwrite existing empty file"
+    );
+}
+
+#[test]
+fn audit_query_and_verify_strip_ansi_escapes_from_error_output() {
+    let dir = ScratchDir::new("c2ansi");
+    let log = dir.path().join("audit.jsonl");
+    std::fs::write(&log, "{\"\\u001b[31mboom\":1}\n").unwrap();
+
+    for args in [vec!["audit", "query"], vec!["audit", "verify"]] {
+        let out = Command::new(moat_bin())
+            .args(&args)
+            .arg(&log)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains('\x1b'), "{args:?} leaked ANSI: {stderr:?}");
+    }
+}

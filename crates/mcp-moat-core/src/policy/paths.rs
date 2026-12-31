@@ -203,9 +203,7 @@ impl PolicyEngine {
                 // Windows: a canonical root begins with `\\\\?\\`, a path as written does not.
                 let text = root.to_string_lossy();
                 let plain = Path::new(text.strip_prefix(r"\\?\").unwrap_or(&text));
-                path.strip_prefix(root)
-                    .or_else(|_| path.strip_prefix(plain))
-                    .ok()
+                strip_root_prefix(path, root).or_else(|| strip_root_prefix(path, plain))
             })
             .unwrap_or(path);
         below_root.components().find_map(|part| {
@@ -478,18 +476,36 @@ pub(super) fn spelling(name: &str) -> String {
         .collect()
 }
 
+fn disk_match_key(name: &str) -> String {
+    let s = spelling(name);
+    #[cfg(windows)]
+    {
+        let lower = s.to_lowercase();
+        let trimmed = lower.trim_end_matches(['.', ' ']);
+        if trimmed.is_empty() {
+            lower
+        } else {
+            trimmed.to_string()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
 /// The name in `folder` that a server can open for `segment`: `segment` itself, or if there is no
-/// such file, the one with the same `spelling`.
+/// such file, the one with the same `spelling` (and on Windows, case/trailing dots or spaces).
 fn name_on_disk(folder: &Path, segment: &OsStr) -> Result<OsString> {
     // Plain ASCII names need the lookup too: the Kelvin sign U+212A composes to `K`.
     if folder.join(segment).symlink_metadata().is_ok() {
         return Ok(segment.to_os_string());
     }
-    let wanted = spelling(&segment.to_string_lossy());
+    let wanted = disk_match_key(&segment.to_string_lossy());
     let mut found = None;
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        if spelling(&name.to_string_lossy()) == wanted && found.replace(name).is_some() {
+        if disk_match_key(&name.to_string_lossy()) == wanted && found.replace(name).is_some() {
             return Err(MoatError::PolicyViolation(
                 "Several files differ from this name only in the spelling of spaces or accents. Use the exact name.".to_string(),
             ));
@@ -602,11 +618,15 @@ pub(super) fn percent_decode_repeatedly(input: &str) -> String {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'%' && i + 2 < bytes.len() {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
-                if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                    out.push(v);
-                    i += 3;
-                    continue;
+                let hex_bytes = &bytes[i + 1..i + 3];
+                if hex_bytes.iter().all(u8::is_ascii_hexdigit) {
+                    if let Ok(hex) = std::str::from_utf8(hex_bytes) {
+                        if let Ok(v) = u8::from_str_radix(hex, 16) {
+                            out.push(v);
+                            i += 3;
+                            continue;
+                        }
+                    }
                 }
             }
             out.push(bytes[i]);
@@ -621,28 +641,57 @@ pub(super) fn percent_decode_repeatedly(input: &str) -> String {
     current
 }
 
-pub fn validate_lexical_syntax(path_str: &str) -> Result<()> {
+pub(super) const FORBIDDEN_NT_PREFIXES: [&str; 9] = [
+    "/??/",
+    "/device/",
+    "/global??/",
+    "/globalroot/",
+    "/dosdevices/",
+    "/systemroot/",
+    "/basenamedobjects/",
+    "/arcname/",
+    "/kernelobjects/",
+];
+
+fn strip_root_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    if let Ok(rest) = path.strip_prefix(root) {
+        return Some(rest);
+    }
+    #[cfg(windows)]
+    {
+        let mut p_comps = path.components();
+        for r_comp in root.components() {
+            let p_comp = p_comps.next()?;
+            if !p_comp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&r_comp.as_os_str().to_string_lossy())
+            {
+                return None;
+            }
+        }
+        Some(p_comps.as_path())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Rejects Windows UNC paths, NT Object Manager prefixes, illegal colons (ADS/drive-relative),
+/// and null bytes without touching the filesystem. Safe for git pointer targets that legitimately
+/// contain relative `..` segments.
+pub(super) fn validate_no_unc_or_device(path_str: &str) -> Result<()> {
     let trimmed = path_str.trim();
 
     // 1. Prevent Windows UNC paths and NT Object Manager namespaces. Normalize
     //    separators first so mixed forms such as `\/?\C:\` are caught too.
     //    `//` covers `\\`, `\\?\`, `\\.\` and `//server/share`.
     let normalized_prefix = trimmed.replace('\\', "/").to_lowercase();
-    let forbidden_prefixes = [
-        "//",
-        "/??/",
-        "/device/",
-        "/global??/",
-        "/globalroot/",
-        "/dosdevices/",
-        "/systemroot/",
-        "/basenamedobjects/",
-        "/arcname/",
-        "/kernelobjects/",
-    ];
-    if forbidden_prefixes
-        .iter()
-        .any(|prefix| normalized_prefix.starts_with(prefix))
+    if normalized_prefix.starts_with("//")
+        || FORBIDDEN_NT_PREFIXES
+            .iter()
+            .any(|prefix| normalized_prefix.starts_with(prefix))
     {
         return Err(MoatError::PolicyViolation(
             "UNC network and device namespace paths are strictly prohibited".to_string(),
@@ -683,6 +732,13 @@ pub fn validate_lexical_syntax(path_str: &str) -> Result<()> {
             "Null bytes in path are prohibited".to_string(),
         ));
     }
+
+    Ok(())
+}
+
+pub fn validate_lexical_syntax(path_str: &str) -> Result<()> {
+    let trimmed = path_str.trim();
+    validate_no_unc_or_device(trimmed)?;
 
     // 4. Prevent DOS 8.3 short names (PROGRA~1, MOAT~1.TOM). Names that only contain a tilde,
     //    such as "com~example~app", are ordinary names.
@@ -778,4 +834,24 @@ fn matches_name(pattern: &str, name: &str) -> bool {
         rest = &rest[at + part.len()..];
     }
     rest.ends_with(last)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_on_disk_matches_trailing_dots_and_spaces_under_verbatim_prefix() {
+        let dir = std::env::temp_dir().join(format!("moat-name-on-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("foo.txt"), "x").unwrap();
+        let verbatim = dir.canonicalize().unwrap();
+        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+        for alias in ["foo.txt.", "foo.txt ", "FOO.TXT.. "] {
+            let found = name_on_disk(&verbatim, OsStr::new(alias)).unwrap();
+            assert_eq!(found, OsStr::new("foo.txt"), "{alias:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -2,24 +2,33 @@ use similar::{ChangeTag, TextDiff};
 use std::io;
 use std::path::Path;
 
-/// Renders a plain unified diff
+/// Renders a plain unified diff: each change with three lines around it, so that the prompt does
+/// not cut the change out of a long file.
 pub fn render_diff(old_content: &str, new_content: &str, file_name: &str) -> String {
-    let diff = TextDiff::from_lines(old_content, new_content);
+    let diff = TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(250))
+        .diff_lines(old_content, new_content);
     let mut output = String::new();
 
     output.push_str(&format!("--- a/{}\n", file_name));
     output.push_str(&format!("+++ b/{}\n", file_name));
 
-    for change in diff.iter_all_changes() {
-        let sign = match change.tag() {
-            ChangeTag::Delete => "-",
-            ChangeTag::Insert => "+",
-            ChangeTag::Equal => " ",
-        };
-        output.push_str(&format!("{}{}", sign, change));
-        if !change.as_str().is_some_and(|s| s.ends_with('\n')) {
-            output.push('\n');
+    for hunk in diff.unified_diff().iter_hunks() {
+        output.push_str(&format!("{}\n", hunk.header()));
+        for change in hunk.iter_changes() {
+            let sign = match change.tag() {
+                ChangeTag::Delete => "-",
+                ChangeTag::Insert => "+",
+                ChangeTag::Equal => " ",
+            };
+            output.push_str(&format!("{}{}", sign, change));
+            if !change.as_str().is_some_and(|s| s.ends_with('\n')) {
+                output.push('\n');
+            }
         }
+    }
+    if old_content == new_content {
+        output.push_str("(no changes)\n");
     }
 
     output
@@ -27,31 +36,39 @@ pub fn render_diff(old_content: &str, new_content: &str, file_name: &str) -> Str
 
 /// Renders an ANSI-colored unified diff (Green for insert, Red for delete, Bold Cyan for header)
 pub fn render_colored_diff(old_content: &str, new_content: &str, file_name: &str) -> String {
-    let diff = TextDiff::from_lines(old_content, new_content);
+    let diff = TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(250))
+        .diff_lines(old_content, new_content);
     let mut output = String::new();
     let safe_name = crate::display_safe(file_name, false);
 
     output.push_str(&format!("\x1b[1;36m--- a/{}\x1b[0m\n", safe_name));
     output.push_str(&format!("\x1b[1;36m+++ b/{}\x1b[0m\n", safe_name));
 
-    for change in diff.iter_all_changes() {
-        let safe_change = crate::display_safe(&change.to_string(), true);
-        let nl = if safe_change.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        match change.tag() {
-            ChangeTag::Delete => {
-                output.push_str(&format!("\x1b[31m-{}{}\x1b[0m", safe_change, nl));
-            }
-            ChangeTag::Insert => {
-                output.push_str(&format!("\x1b[32m+{}{}\x1b[0m", safe_change, nl));
-            }
-            ChangeTag::Equal => {
-                output.push_str(&format!(" {}{}", safe_change, nl));
+    for hunk in diff.unified_diff().iter_hunks() {
+        output.push_str(&format!("{}\n", hunk.header()));
+        for change in hunk.iter_changes() {
+            let safe_change = crate::display_safe(&change.to_string(), true);
+            let nl = if safe_change.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            match change.tag() {
+                ChangeTag::Delete => {
+                    output.push_str(&format!("\x1b[31m-{}{}\x1b[0m", safe_change, nl));
+                }
+                ChangeTag::Insert => {
+                    output.push_str(&format!("\x1b[32m+{}{}\x1b[0m", safe_change, nl));
+                }
+                ChangeTag::Equal => {
+                    output.push_str(&format!(" {}{}", safe_change, nl));
+                }
             }
         }
+    }
+    if old_content == new_content {
+        output.push_str("(no changes)\n");
     }
 
     output
@@ -143,6 +160,22 @@ mod tests {
         assert!(diff.contains("-line2"));
         assert!(diff.contains("+line2_modified"));
         assert!(diff.contains("+line3"));
+    }
+
+    #[test]
+    fn a_change_in_a_long_file_shows_only_its_surroundings() {
+        let old: String = (1..=2000).map(|n| format!("line {n}\n")).collect();
+        let new = old.replace("line 1000\n", "line changed\n");
+        for diff in [
+            render_diff(&old, &new, "a.txt"),
+            render_colored_diff(&old, &new, "a.txt"),
+        ] {
+            assert!(diff.contains("-line 1000") && diff.contains("+line changed"));
+            assert!(diff.contains(" line 997\n") && diff.contains(" line 1003\n"));
+            assert!(!diff.contains("line 996\n") && diff.len() < 300, "{diff}");
+            assert!(diff.contains("@@ -997,7 +997,7 @@"), "{diff}");
+        }
+        assert!(render_diff(&old, &old, "a.txt").contains("no changes"));
     }
 
     #[test]

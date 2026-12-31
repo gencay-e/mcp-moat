@@ -332,7 +332,10 @@ fn preset_tools_keep_their_free_arguments() {
 
 #[test]
 fn a_call_with_very_many_paths_is_blocked_at_once() {
-    let folder = std::env::temp_dir();
+    // Resolves Windows short names such as RUNNER~1, which the path rules reject.
+    let folder = std::env::temp_dir().canonicalize().unwrap();
+    let text = folder.to_str().unwrap();
+    let folder = std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text));
     let config = PolicyConfig {
         allowed_paths: vec![folder.clone()],
         ..PolicyConfig::default()

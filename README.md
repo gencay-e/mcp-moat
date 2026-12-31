@@ -15,7 +15,7 @@ A policy proxy for MCP servers, written in Rust. `moat` sits between an MCP clie
 
 <img alt="Terminal recording: moat runs in front of the filesystem server. It masks a key in project/notes.md, blocks a read of ../.ssh/id_ed25519, shows a prompt with a diff before a write to project/.env, which is answered with no, and moat audit verify reports the chain as intact" src="https://raw.githubusercontent.com/gencay-e/mcp-moat/main/docs/images/moat-demo-prompt.gif" width="900">
 
-moat 0.8.0 in front of `@modelcontextprotocol/server-filesystem`. The prompt is moat's own output. The lines with a check mark or a cross are summaries by [scripts/demo.py](https://github.com/gencay-e/mcp-moat/blob/main/scripts/demo.py), which compares them with the real responses.
+moat 0.8.1 in front of `@modelcontextprotocol/server-filesystem`. The prompt is moat's own output. The lines with a check mark or a cross are summaries by [scripts/demo.py](https://github.com/gencay-e/mcp-moat/blob/main/scripts/demo.py), which compares them with the real responses.
 
 * **Keeps the agent in your folders.** A path outside `--allow` is blocked, also with `..`, symlinks, encoded characters or a git repository above the folder.
 * **Blocks what it does not know.** A tool runs only if you list it, a preset enables it or it is a standard file tool such as `read_file`.
